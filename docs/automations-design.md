@@ -30,7 +30,7 @@ Landed:
   by reason, Settings tab for what spans the whole flow (exit condition, From,
   timing).
 - Four templates: Welcome email, Welcome series, Trial onboarding, Win back.
-- Docs: `PRODUCT.md` (§2, §4, §5, §6.14, §6.19, §7.1, §9, §10.1), `AGENTS.md` gotchas.
+- Docs: `PRODUCT.md` (§2, §4, §5, §6.14, §6.19, §7.1, §9, §10.1), and the Invariants section below.
 
 Not landed, tracked in §11 and `docs/backlog.md`: the Phase 2 nodes and triggers
 (§9), cursor migration of in-flight enrollments to a new version (§2), the
@@ -76,6 +76,60 @@ rather than being blocked (§7), matching what campaigns already do; the send
 window carries a **per-automation timezone** (§3); and there is still **one
 trigger node per automation**, with `/enroll` able to enter any automation
 regardless of its trigger, which answers open question 2 (§11).
+
+### Invariants (as built)
+
+These moved here from the `AGENTS.md` gotchas. Each is argued at length in the
+section it cites; this is the short form to check a change against.
+
+- **`campaign_recipients` is the shared send ledger, not a campaign-only table**
+  (§3.1). Automation send nodes write rows here too (`campaign_id` NULL,
+  `automation_id` / `automation_enrollment_id` / `automation_node_key` /
+  `visit_no` set), which is why `campaign_id` is nullable. That is deliberate and
+  load-bearing: one lookup by `provider_message_id` in the SES webhook resolves a
+  row whichever producer wrote it, and open/click tracking, one-click unsubscribe
+  and the account-health bounce-rate maths therefore cover automation mail with
+  no second ledger. When you add a query here, decide explicitly whether it wants
+  campaign rows only (filter on `campaign_id`, as `services/metrics.ts` does via
+  its inner join) or every send the account made (leave it unfiltered, as
+  `enforceAccountHealth` does, because reputation is account-wide). The name is a
+  misnomer pending a rename.
+- **Waits live in Postgres, never as BullMQ delayed jobs** (§5.1). A wait is
+  `automation_enrollments.next_run_at` plus the partial index on it; Redis only
+  carries ID-only "advance now" messages. A delayed job would break hard rule 2
+  (a Redis flush silently drops every in-flight enrollment with nothing to
+  rebuild from) and a 5-day wait for 50k subscribers would be 50k durable Redis
+  keys per node. The 60 s `automation_tick` is the durable backstop; enrollment
+  enqueues an immediate `advance_automation_enrollment` for latency. Do not add a
+  third clock.
+- **Quota exhaustion holds an enrollment, it never skips the node** (§5.6).
+  `next_run_at` moves about 1 h out with `hold_reason` set (same for past_due,
+  sending disabled and risk-paused), because a late welcome email is recoverable
+  and a dropped one is not. The hold is bounded: past 7 days on one node the send
+  is written as `skipped` / `too_stale` and the cursor moves on, so an account
+  that upgrades weeks later does not blast a month of stale onboarding at once.
+  Keep both halves; most tools ship one.
+- **The dispatcher claims round-robin by account, not by a global
+  `ORDER BY next_run_at`** (§5.3). With unlimited runs, one org importing 50k
+  contacts into a welcome flow would otherwise occupy every tick and starve every
+  other tenant's welcome email behind it. `automation_tick` takes at most
+  `AUTOMATION_TICK_PER_ACCOUNT` (2000, in `src/queue/handlers/automation-tick.ts`)
+  due enrollments per account per tick and moves to the next account; the
+  overflow is deferred to the next tick, never dropped. That per-account cap is
+  also the fair-use ceiling `PRODUCT.md §6.19` publishes, so change the number in
+  both places.
+- **A stuck `sending` enrollment is NOT failed by the sweep** (§5.3). That is the
+  campaign rule, and it does not carry: a failed recipient row costs one email, a
+  failed enrollment costs the rest of the person's series with no retry path. The
+  enrollment's own ledger row says what is safe: the sweep puts the enrollment
+  back to `active`, due now, and the idempotent send handler sends (no row or
+  `pending`) or just moves the cursor (terminal row). Only a ledger row still
+  `sending` on a fresh lock defers it to the next sweep.
+- **Pausing an automation still enrolls new joiners**, held at the trigger
+  (`hold_reason = automation_paused`) and released by Resume, so a pause never
+  loses a signup.
+- **`automations.sandbox` is re-stamped on every plan write**
+  (`services/automation-sandbox.ts`), never only at publish.
 
 ---
 

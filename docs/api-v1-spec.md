@@ -754,6 +754,23 @@ was valid and the answer is data, not an error.
   disagreed with enforcement would be worse than none.
 - `PRODUCT.md` gets a Public API section in the same PR that ships this.
 
+### 4.1 The MCP server and Day3 Markdown
+
+- The MCP server (`app/api/mcp`, `src/mcp/`) speaks the protocol directly rather
+  than via the reference SDK. It is tools-only, so every exchange is one JSON-RPC
+  request in, one JSON response out, and the SDK's transport wants Node req/res
+  plus a session store. It is stateless: no session id, and every request
+  re-authenticates. It accepts the same bearer key the REST API uses, or a Clerk
+  OAuth access token carrying the same scope names (`src/mcp/auth.ts`); both
+  resolve to one account and one grant.
+- Campaign bodies written over the API arrive as **Day3 Markdown**
+  (`src/lib/campaign-markdown.ts`) and are converted to real builder sections, so
+  an externally-authored email stays editable in the composer.
+  `markdownToSections` output is email-safe *by construction* (text is
+  `escapeHtml`'d, only allowlisted tags are emitted) and must NOT be passed
+  through `sanitizeHtml`: that pass double-escapes `&` in URLs. The one exception
+  is the `:::html` passthrough, which is author-supplied and is sanitized.
+
 ## 5. Open questions
 
 1. ~~**Key management UI placement**~~ — **resolved: a dedicated page**

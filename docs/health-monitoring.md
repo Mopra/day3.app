@@ -1,6 +1,6 @@
 # Health, readiness & worker liveness
 
-Day3 runs two tiers — the **web tier** on Vercel (Next.js: API + SPA, the queue
+Day3 runs two tiers: the **web tier** on Vercel (Next.js: API + SPA, the queue
 *producer*) and the **VPS worker** (BullMQ *consumer* + the 15-min cron sweep).
 Each needs to be observable so a dead component is caught before customers notice
 (a stalled worker means campaigns silently stop sending).
@@ -9,8 +9,8 @@ Each needs to be observable so a dead component is caught before customers notic
 
 Public, unauthenticated, never cached. It returns a JSON body and an HTTP status:
 
-- **200** — DB is reachable. The web tier is serving and should stay in rotation.
-- **503** — DB is unreachable. A load balancer / uptime monitor should treat the
+- **200**: DB is reachable. The web tier is serving and should stay in rotation.
+- **503**: DB is unreachable. A load balancer / uptime monitor should treat the
   instance as down.
 
 A failing **cron** or **worker** sub-check does *not* flip the HTTP status to
@@ -38,23 +38,23 @@ while the HTTP code stays 200. Monitor the JSON body to alert on those.
 
 Every DB-backed sub-check reports a `durationMs`, and each one runs under a
 client-side deadline (4s per check, 9s for the whole handler). **The endpoint
-always answers** — see "Why the probe can never hang" below for why that property
+always answers**. See "Why the probe can never hang" below for why that property
 matters more than it sounds.
 
-- **db** — a `select 1` round-trip. `ok:false` → HTTP 503.
-- **cron** — the most recent `cron` row in `job_logs` (written at the end of every
+- **db**: a `select 1` round-trip. `ok:false` → HTTP 503.
+- **cron**: the most recent `cron` row in `job_logs` (written at the end of every
   `runScheduledSweeps`). Stale if older than 40 minutes (>2 missed 15-min runs),
   which means the worker's repeatable job has stopped.
-- **worker** — the worker's Redis heartbeat (`day3:worker:heartbeat`), written
+- **worker**: the worker's Redis heartbeat (`day3:worker:heartbeat`), written
   every 30s. Stale after 90s. If Redis is unreachable from the web tier the
-  worker check reports `"heartbeat unavailable"` and stays `ok` — the cron check
+  worker check reports `"heartbeat unavailable"` and stays `ok`. The cron check
   still catches a dead worker against the DB (which never needs Redis).
 
 ## Why the probe can never hang
 
 Diagnosed 2026-08-04, after `go.day3.app/api/health` spent weeks flapping
 "offline" in runs of ~5 consecutive checks and then recovering on its own. The
-monitor recorded `TTFB timeout after 21000ms` every time — never a status code.
+monitor recorded `TTFB timeout after 21000ms` every time, never a status code.
 
 The cause was not slowness anywhere. TLS to the Vercel edge completed in ~100ms,
 the Supabase pooler answered in ~330ms and Redis in ~25ms throughout, and other
@@ -63,13 +63,13 @@ serverless instance froze between invocations holding a Postgres socket whose pe
 had gone away without ever delivering a FIN or RST. On thaw, the instance wrote
 `select 1` into that half-open socket, and:
 
-- `connect_timeout` did not apply — the connection was already established;
-- `statement_timeout` did not apply — it is a **server-side** parameter, and the
+- `connect_timeout` did not apply: the connection was already established;
+- `statement_timeout` did not apply: it is a **server-side** parameter, and the
   query never reached a server;
 - **postgres.js has no client-side query timeout at all.**
 
 So the query hung indefinitely. The request produced *no response byte*, which a
-monitor can only record as a TTFB timeout — indistinguishable from the whole app
+monitor can only record as a TTFB timeout, indistinguishable from the whole app
 being down. And because the web pool is `max: 1`, the abandoned query held the
 instance's only connection, so every later request routed to that warm instance
 hung the same way. That is the run of ~5 failures; it ended when the platform
@@ -83,7 +83,7 @@ Three properties keep it fixed (`src/lib/deadline.ts`, `src/db/client.ts`):
 1. **Client-side deadlines** on every dependency (`withDeadline`). A wedged socket
    becomes a fast, explicit 503 rather than silence.
 2. **`resetDb()` on a blown deadline.** A timed-out query is abandoned, not
-   cancelled, and keeps occupying its connection — so the pool *must* be thrown
+   cancelled, and keeps occupying its connection, so the pool *must* be thrown
    away or the wedge outlives the request. This is what collapses a multi-minute
    run of failures into a single failed probe (verified: 1 of 5 vs 5 of 5).
 3. **`idle_timeout` + `keep_alive`** on the web pool, so stale sockets are recycled
@@ -105,6 +105,29 @@ comment in `src/db/client.ts` for the full reasoning.
 The general lesson, which applies well beyond this endpoint: **`statement_timeout`
 is a runaway-query cap, not a hang guard.** Any web-tier query that must not hang
 needs a client-side ceiling too.
+
+### Rules for agents
+
+- **`statement_timeout` is not a hang guard.** It is a server-side parameter, so
+  it only bounds queries the server actually receives, and postgres.js has no
+  client-side query timeout. A half-open socket (peer gone, no FIN/RST: what a
+  frozen-then-thawed serverless instance holds) swallows a query forever: no
+  response, no error, and with `max: 1` the wedged connection takes every later
+  request on that instance with it. Wrap web-tier queries that must not hang in
+  `withDeadline` (`src/lib/deadline.ts`) and call `resetDb()` when one trips,
+  because abandoning a query does not free its connection.
+- **Never set `max_lifetime` on the web pool.** postgres.js arms that timer once
+  at connect and never cancels it, so it fires whatever the connection is doing
+  (the full mechanism is above). The visible damage is a burst of unrelated
+  `write CONNECTION_DESTROYED` 500s, which is the recovery path, not the fault.
+  `idle_timeout` is the safe equivalent: the pool cancels it whenever the
+  connection is busy (`move()` in postgres.js), so it can only ever retire an
+  idle connection, which is exactly the one that may have gone stale.
+- **Liveness is `GET /api/health`** (200 healthy / 503 if DB down). It reports
+  DB, cron-sweep freshness, and the worker's Redis heartbeat
+  (`day3:worker:heartbeat`, written every 30s by `worker/index.ts` via
+  `src/lib/heartbeat.ts`). Wire monitors and the supervisor per "Wiring it up"
+  below.
 
 ### Querying cron staleness directly (SQL)
 
@@ -133,14 +156,14 @@ https://go.day3.app/api/health
 
 - Alert when the status code is **not 200** (covers the DB-down 503).
 - **REQUIRED (not optional): also assert on the JSON body.** A dead/stalled
-  worker keeps the HTTP status at **200** by design — a status-code-only monitor
+  worker keeps the HTTP status at **200** by design. A status-code-only monitor
   stays green while campaigns have silently stopped sending. Configure a
   body/content assertion so the check FAILS when either is true:
   - `status != "ok"`, or
   - `checks.worker.ok == false`
 
   Most monitors support this directly (Checkly: a Playwright/`expect` assertion
-  on the JSON; Better Uptime / UptimeRobot: "keyword" / "response body" rule —
+  on the JSON; Better Uptime / UptimeRobot: "keyword" / "response body" rule:
   alert when the body does **not** contain `"status":"ok"`). Without this, the
   single most important failure (worker down) is invisible. Treat wiring it as a
   go-live blocker.
@@ -155,18 +178,18 @@ The worker (`npm run worker` → `worker/index.ts`) writes the Redis heartbeat a
 logs `"worker ready"` / `"cron sweep scheduled"` on startup. Run it under a
 supervisor that restarts on crash:
 
-**pm2** (matches the go-live runbook — `pm2 restart day3-worker`). Use the
+**pm2** (matches the go-live runbook: `pm2 restart day3-worker`). Use the
 checked-in process file, not a bare `pm2 start "npm run worker"`: the file sets
 `kill_timeout` to 60 s, and pm2's default of **1.6 s** turns every restart into a
 crash from the worker's point of view (SIGKILL before the in-flight batch can
-hand its rows back — see "Graceful shutdown" below).
+hand its rows back; see "Graceful shutdown" below).
 
 ```bash
 cd /opt/day3
 pm2 start ecosystem.config.cjs
 pm2 save                      # persist the process list
 pm2 startup                   # ONCE per machine: prints the systemd command that
-                              # makes pm2 itself come back after a reboot — run it.
+                              # makes pm2 itself come back after a reboot. Run it.
 # pm2 auto-restarts on crash; inspect with:
 pm2 logs day3-worker
 pm2 status
@@ -222,26 +245,26 @@ journalctl -u day3-worker -f
 
 The supervisor restarts the *process*; the **heartbeat + cron checks on
 `/api/health`** are how you detect a worker that's running but wedged (e.g.
-blocked on a hung Redis connection) — the process is up but not beating.
+blocked on a hung Redis connection): the process is up but not beating.
 
 ## Error reporting (the other half of "nothing pages")
 
 `/api/health` catches a *dead* component. It does **not** catch errors in
-otherwise-healthy code — a 500 on an API route, a dead-lettered job (retries
+otherwise-healthy code: a 500 on an API route, a dead-lettered job (retries
 exhausted), or a **reputation auto-pause** (an account auto-disabled for a high
 bounce/complaint rate, which can precede an SES account-level suspension that
 affects every tenant). Those are shipped to the error sink instead.
 
 Set `ERROR_REPORTING_DSN` (or `SENTRY_DSN`) on **both** tiers (Vercel env + the
 worker `.env`). It's an HTTP collector URL; the app POSTs redacted JSON
-(`{ message, error, context }` — never secrets) fire-and-forget (see
+(`{ message, error, context }`, never secrets) fire-and-forget (see
 `src/lib/logger.ts`). A vanilla Sentry DSN needs a small collector/shim to accept
 this shape; any HTTP endpoint (a webhook-to-Slack, a log drain's HTTP intake)
 works directly.
 
 If it is unset in production, both tiers log a loud boot warning
 (`No ERROR_REPORTING_DSN/SENTRY_DSN set in production…`). **Set it before
-launch** — without it, dead-lettered jobs and reputation auto-pauses page no one.
+launch**. Without it, dead-lettered jobs and reputation auto-pauses page no one.
 
 ## Build/version info
 

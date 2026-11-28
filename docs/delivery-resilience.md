@@ -1,6 +1,6 @@
 # Delivery resilience: what happens when something dies
 
-Last verified: 2026-09-18.
+Last verified: 2026-11-28.
 
 Day3 sends mail from one long-running worker (`worker/index.ts`) that drains a
 BullMQ queue in Redis and runs a 15-minute cron sweep. Postgres is the only
@@ -120,8 +120,10 @@ few seconds. Nothing is failed.
   throttle is absorbed with a braked retry (3 attempts). A persistent one
   pauses the campaign with `paused_code = rate_limit`; the sweep auto-resumes
   after 10 min.
-- **Daily quota:** campaign paused with `daily_limit`; auto-resumed every ~2 h
-  until SES lets it through. Transactional rows return to `queued` and retry.
+- **Daily quota:** campaign paused with `daily_limit`; the sweep resumes it once
+  the daily budget shows real bulk headroom (falling back to a retry every ~2 h
+  when the ceiling is unknown). Transactional rows return to `queued` and retry.
+  See "The daily ceiling is metered" below.
 - **Account suspended / configuration set missing:** campaign paused
   (`suspended` / `config`), ops paged, never auto-resumed.
 - **Identity not verified:** sending domain flipped to `failed`, campaign
@@ -147,6 +149,88 @@ few seconds. Nothing is failed.
   run that long.
 - Webhook emission is best-effort by design; `webhook_deliveries` is the outbox
   and the sweep drains it.
+
+## Rules for agents
+
+These are the invariants the matrix above depends on. Break one and a recovery
+path quietly stops being safe.
+
+### The `attempted_at` stamp (recipients stuck in `sending`)
+
+Recipients stuck in `sending` (crashed batch) are resolved by the cron sweep on
+`campaign_recipients.attempted_at`, which the send handlers stamp in a guarded
+write immediately before each provider call: a stale row WITH the stamp is swept
+to `failed`, never back to `pending` (the email may have left; resending could
+duplicate), while a stale row WITHOUT it provably never reached the provider and
+goes back to `pending` for the reconcile stage to re-fan out. A batch sends
+serially, so a crash costs at most one recipient per lane, not the whole claimed
+batch.
+
+- **Keep the stamp immediately before the provider call** and keep it guarded on
+  `status = 'sending'`. RETURNING nothing means the sweep already took the row
+  and it must not be sent.
+- The same sweep also releases the swept rows' quota reservation, auto-resumes
+  campaigns paused by machine codes (`rate_limit` / `daily_limit` / `quota`, see
+  `campaigns.paused_code`; user pauses never auto-resume), and re-enqueues the
+  driving job for campaigns stranded in `pending_review` / `approved` /
+  `generating_recipients`.
+
+### Outbound mail is paced, and the pacer is the only thing that knows the rate
+
+SES enforces a max send *rate* (emails/second) separately from the 24-hour
+quota, and nothing else in the send path bounds it: the lanes send as fast as the
+socket allows. So every send goes through `withSendPacing`
+(`src/email/send-rate.ts`), a Redis-held GCRA limiter wrapped around the
+`EmailProvider` in `worker/index.ts`.
+
+- **Wrapped at the provider, not in the send loop**, so campaign batches,
+  transactional sends and form confirmations are paced by construction and a new
+  send path can't forget to opt in.
+- **Redis-held** because the ceiling belongs to the AWS account, so every lane
+  and replica draws down one budget.
+- The rate is read live (`GetAccount` → `SendQuota.MaxSendRate`, hourly) because
+  AWS raises it on its own as reputation builds; `SES_MAX_SEND_RATE` overrides.
+- It fails open (unpaced, logged once) rather than blocking mail, and absorbs a
+  stray throttle with a braked retry, but only a *plain* throttle.
+  Daily-quota/suspension/misconfig still reach the handler and pause the
+  campaign.
+
+### The daily ceiling is metered, and bulk yields to transactional at it
+
+SES caps the AWS account per rolling 24 hours as well as per second, and that
+cliff stops every tenant at once, so `src/email/send-budget.ts` wraps the
+provider *outside* the pacer: an hourly Redis ledger (one Lua round trip per
+send, so every lane and replica draws down one number) plus SES's own
+`SentLast24Hours` as the authority on the level.
+
+- Campaign and automation sends pass `kind: "bulk"` and are refused once they
+  would eat the reserve held back for transactional mail. Transactional is never
+  refused here, because a signup confirmation nobody receives breaks the product
+  for someone standing there waiting.
+- A refusal is deliberately the same `rate_limited` + `E_DAILY_LIMIT_EXCEEDED`
+  contract SES itself returns, so the handlers already do the right thing (batch
+  back to `pending`, campaign paused `daily_limit`, automation held
+  `provider_daily_limit`) and only the wording and the resume timing are new: the
+  sweep resumes on real headroom instead of a blind 2h timer.
+- **Match on that code with `startsWith`, never `===`**, because the budget
+  appends its retry estimate.
+- Everything fails OPEN (unknown ceiling, dead Redis, failed `GetAccount` all
+  mean "send it"): this exists to stop mail being lost, and a budget that stops
+  mail on its own would be worse than the problem.
+- Crossing 70 / 90 / 98% pages via `logger.reportError`, deduped in Redis so
+  replicas raise one page. The admin SES card mirrors those thresholds and
+  restates them locally (it is a client component and this module reaches AWS),
+  so move them together.
+
+### The SES client runs with `maxAttempts: 1`
+
+The SES client (`src/email/ses.ts`) deliberately runs with `maxAttempts: 1`.
+SDK-internal retries can silently double-send when a response is lost after SES
+accepted the message. Retry policy lives in the send-batch handler, where
+`campaign_recipients.status` keeps it duplicate-safe: only provably-unsent errors
+(connection-phase network failures, provider-rejected requests) ever return a
+recipient to `pending`; ambiguous errors (timeouts, 5xx) stay terminal for that
+recipient.
 
 ## What is still single
 

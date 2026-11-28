@@ -220,6 +220,23 @@ Two things stay out of the API on purpose:
   body, and therefore every address.
 
 ## Operating notes (Day3 side)
+- **Emit from the choke point, not next to it.** `webhook_endpoints` /
+  `webhook_deliveries` push delivery, bounce, complaint and suppression events to
+  the tenant's own app (`src/services/webhook-events.ts`). Every emission sits
+  INSIDE the guard that already makes its write idempotent: an `email_events`
+  insert whose `onConflictDoNothing` actually returned a row, a status `UPDATE`
+  whose `WHERE` actually matched. SNS is at-least-once and jobs retry, so
+  emitting *beside* that guard replays the event at the customer's endpoint on
+  every redelivery. `addSuppression` and its bulk twin `addSuppressions`
+  (`src/services/suppression.ts`) are the only writers of `suppression.created`;
+  don't add another. Emission never throws (the real work already committed).
+- Endpoint URLs are tenant-supplied and fetched by our worker:
+  `src/lib/webhook-url.ts` is an SSRF boundary (public https only, validated at
+  the socket's own DNS lookup, no redirects followed). Treat changes to it as
+  security changes.
+- Endpoint management over the API sits behind `webhooks:manage`, off by
+  default, reads included (see "Managing endpoints from code"): a leaked base-grant
+  key must not be able to attach a silent feed of every address the account mails.
 - Emission is best-effort at the queue and durable in Postgres: delivery rows are
   written before anything is enqueued, and the 15-minute cron sweep
   (`sweepWebhookDeliveries`) re-queues anything whose job was lost and returns

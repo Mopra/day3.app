@@ -1,7 +1,7 @@
 # Review trust: sampling the AI pass on transactional mail
 
 Transactional mail (`POST /v1/emails`) is content-reviewed per **content
-fingerprint**, not per request (AGENTS.md hard rule 6). Two engines run on a new
+fingerprint**, not per request ([content-review.md](content-review.md)). Two engines run on a new
 fingerprint: the deterministic checks in `src/services/risk.ts`, which are free,
 and the AI pass in `src/services/risk-ai.ts` (Claude Haiku 5.5 at low reasoning
 effort via OpenRouter by default, overridable with `OPENROUTER_RISK_MODEL`), which
@@ -132,8 +132,8 @@ The thresholds are constants at the top of `src/services/review-trust.ts`:
 
 The 14-day ramp is not a trust constant: it comes from `src/services/send-ramp.ts`.
 
-These are product decisions. AGENTS.md hard rule 6 and this document restate
-them, so **move all three together**. Before raising `TRUSTED_SAMPLE_EVERY`,
+These are product decisions, and this document restates them, so **move the
+code and this table together**. Before raising `TRUSTED_SAMPLE_EVERY`,
 check the SQL below: the sampled rate is what tells you whether the model is
 still catching anything on trusted accounts.
 

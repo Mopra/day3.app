@@ -31,7 +31,8 @@ non-AWS `SigningCertURL` refused, `TopicArn` allowlist and `SubscribeURL` host p
 `uq_email_events_provider_message_event` plus guarded status transitions; suppression
 re-checked at send time, not only at recipient generation
 ([send-batch.ts:431](../src/queue/handlers/send-batch.ts#L431)); RFC 8058 one-click
-unsubscribe; app-level thresholds below SES's own review lines.
+unsubscribe; app-level thresholds that warn at SES's own review lines and pause short of
+where SES would stop the shared account (see "Enforcement already in place" below).
 
 ---
 
@@ -265,6 +266,84 @@ risk-per-line-of-code item in the doc.
 The public answer becomes fully true at the end of step 6 (specifically after W3's phase 3).
 After step 5, everything in it is true except the subdomain claim, which should be softened
 to "new domains are separated" until then.
+
+## Enforcement already in place (rules for agents)
+
+The workstreams above build on three mechanisms that already ship. Each has a
+reason that is easy to undo by accident.
+
+### Reputation enforcement is graduated, and every tier needs a rate AND a count
+
+`src/services/health.ts` mirrors SES: SES reviews at 5% bounces / 0.1% complaints
+and stops a sender at 10% / 0.5%; Day3 warns at SES's review line and pauses an
+account at 8% / 0.3%, short of where SES would stop the shared account. The bars
+used to sit *below* SES's review line (4% / 0.08%), which locked out 4 of the
+first 13 paying accounts on honest-but-stale lists.
+
+The steps:
+
+1. `enforceCampaignHealth` pauses ONE campaign, once, at the warning rate with
+   >= 20 bounces / 3 complaints, after 200 attempted (or a quarter of a small
+   campaign), with `paused_code='reputation'` and `reputation_flagged_at`
+   stamped. The user resumes it (bounced addresses are already suppressed) and
+   the flag survives the resume so it never loops.
+2. `enforceAccountHealth` warns at 5% / 0.1% with >= 20 bounces / 2 complaints
+   (emails the admins, once a week) and pauses at 8% / 0.3% with >= 50 / 5, or
+   at the warning rate once 2 campaigns in the window were flagged. The account
+   pause is one-way (`risk_status` flips and only an operator resumes), so its
+   floor sits well above the noise.
+
+- Every notification says what happened, why inbox providers care, and what to
+  do next. The texts live next to the thresholds in `health.ts` so they move
+  together.
+- Sent campaigns are soft-deleted (`campaigns.deleted_at`) precisely so that
+  deleting a campaign cannot erase the recipient rows the window is computed
+  from.
+- Transactional bounces are counted **per address** off `email_events` (one row
+  per message+address+type), never by charging a message's whole recipient list:
+  a 50-recipient API message with one dead mailbox otherwise read as a 100%
+  bounce rate on its own. That query filters `bounceType` textually because the
+  webhook records soft bounces too and `payload_json` is text a `::jsonb` cast
+  would throw on.
+- `scripts/review-reputation-pauses.ts` re-adjudicates existing pauses. It
+  judges over the account's whole history, not the trailing window, because a
+  paused account's window is empty by construction.
+
+### Spam rejections are counted separately, and they are the earliest signal there is
+
+A mailbox provider refusing a message for its CONTENT ("suspected spam", a DMARC
+policy failure, a blocklist hit) arrives from SES as a *Transient* bounce, which
+every hard-bounce rate deliberately ignores: a transient failure usually means a
+full mailbox and says nothing about the sender. A content rejection is the
+opposite. It is the receiver's verdict on the send, and it moves long before the
+hard bounces or complaints do. The phishing run that prompted this sat at 56%
+content rejections while its hard-bounce rate was a blameless 1.4%, under every
+other bar on the page.
+
+`SPAM_REJECTED_SQL` (in `health.ts`) matches `bounceSubType: ContentRejected`
+plus the diagnostic texts the big receivers use. **Do NOT widen it to all
+Transient bounces**, which would put honest ageing lists on the wrong side of the
+line.
+
+### The new-account send ramp is enforced inside `reserveQuota`, and that is deliberate
+
+`src/services/send-ramp.ts` caps a workspace's daily sends by account age (250 on
+day one, lifting entirely after 14 days) on top of the plan limit, because the
+plan limit never answered "should an account created four minutes ago put
+100,000 emails on the shared SES identity tonight".
+
+- It lives in the quota statement (`reserveQuota`, `src/services/quota.ts`), the
+  one choke point every real send already passes through, rather than at each
+  send path, because a ceiling each caller has to remember to apply is a ceiling
+  the next send path forgets, and "the next send path forgot" is exactly how the
+  API came to have no content review.
+- It only ever LOWERS the ceiling, never grants above the plan: it is not a
+  second meter.
+- Both counters move together in one statement and are released together, or
+  abandoned reservations would eat a young account's ramp for sends it never
+  made.
+- `test/helpers.ts` seeds accounts with `rampLiftedAt` set, so tests that care
+  about the ramp must pass `rampLiftedAt: null` explicitly.
 
 ## Repo rules that apply
 
