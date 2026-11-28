@@ -7,6 +7,7 @@
 
 ## Lately
 
+- 2026-11-28 Fifth wake for the slim quest: AGENTS.md now 119 lines, docs on disk; told session to lint, commit, mark done.
 - 2026-11-28 Fourth wake for the slim quest: session claimed imports.md unwritten, but all docs are on disk. Told it to stop waiting and finish.
 - 2026-11-28 Third wake for the slim quest: docs/imports.md landed, session progressing; sent nothing, only a note.
 - 2026-11-28 Woke again for the same quest (waiting on 2 agents between turns). Told it once more to finish and commit.
