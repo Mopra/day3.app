@@ -114,8 +114,13 @@ action, an `app/api/webhooks/ses-alarm` route reusing the same validator plus ho
 plus a `SES_ALARM_SNS_TOPIC_ARN` allowlist, same handler as 2a. Near-real-time, at roughly
 $0.10 per alarm per month per tenant.
 
-**Thresholds** sit *above* the app-level ones (say 4.5% bounce, 0.1% complaint) so the app's
-own breaker normally fires first and this only catches the case where our pipeline is broken.
+**Thresholds** sit *above* the app's account pause (`BOUNCE_RATE_PAUSE` 8% /
+`COMPLAINT_RATE_PAUSE` 0.3% in `src/services/health.ts`) and *below* the line where SES
+stops the shared account (10% / 0.5%): say 9% bounce, 0.4% complaint. The app's own breaker
+then always fires first, and this one only catches the case where our pipeline is broken.
+Keep the gap if the app thresholds move: a backstop at or under the app's pause line
+pauses honest tenants the graduated tiers deliberately let through (see "Reputation
+enforcement is graduated" below).
 
 **Why the claim holds either way**: the metrics are SES's, and the kill switch is SES's
 (`SendingEnabled: false` on the configuration set). Polling versus alarms changes latency,

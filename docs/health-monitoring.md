@@ -123,6 +123,8 @@ needs a client-side ceiling too.
   `idle_timeout` is the safe equivalent: the pool cancels it whenever the
   connection is busy (`move()` in postgres.js), so it can only ever retire an
   idle connection, which is exactly the one that may have gone stale.
+  There is no env override (`DB_MAX_LIFETIME_S` was removed), and the value must
+  stay an explicit `0`: unset, postgres.js defaults to a random 30 to 60 minutes.
 - **Liveness is `GET /api/health`** (200 healthy / 503 if DB down). It reports
   DB, cron-sweep freshness, and the worker's Redis heartbeat
   (`day3:worker:heartbeat`, written every 30s by `worker/index.ts` via

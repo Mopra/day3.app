@@ -84,13 +84,13 @@ function createDbWithClient(
           // query lands on the pool's backlog, nothing ever closes the socket, so
           // `onclose` never runs and the backlog is never drained: the instance's
           // pool is wedged permanently, silently, with no error raised. Reproduced
-          // against the real pooler by compressing the timer — throughput goes to
+          // against the real pooler by compressing the timer: throughput goes to
           // zero at the first expiry and never recovers.
           //
           // What follows is the visible damage: the hung requests trip
           // `withDeadline`, /api/health calls `resetDb()`, and postgres.js's
           // `destroy()` rejects every other queued query on that instance with
-          // `write CONNECTION_DESTROYED` — a burst of unrelated 500s across
+          // `write CONNECTION_DESTROYED`, a burst of unrelated 500s across
           // whatever routes that instance happened to be holding.
           //
           // Nothing is given up by switching it off. `idle_timeout` above covers
@@ -101,12 +101,14 @@ function createDbWithClient(
           // the idle timer whenever the connection is busy (`move()` in
           // postgres.js), so unlike the lifetime timer it can never retire a
           // connection out from under a live query. The only thing max_lifetime
-          // uniquely caps is a connection that is never idle for 20s — one that is
+          // uniquely caps is a connection that is never idle for 20s, one that is
           // continuously answering queries, i.e. provably not stale.
           //
-          // DB_MAX_LIFETIME_S still overrides if a future pooler makes an age cap
-          // necessary; 0 disables, and that is the default.
-          max_lifetime: Number(process.env.DB_MAX_LIFETIME_S ?? "0"),
+          // There is deliberately no env override: a knob that can only
+          // reintroduce the wedge is a footgun. It must stay an explicit 0,
+          // because leaving it unset gives postgres.js's default of a random
+          // 30 to 60 minutes, which is the same bug on a slower timer.
+          max_lifetime: 0,
         }
       : {}),
     ...(statementTimeoutMs > 0
