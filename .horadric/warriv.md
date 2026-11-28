@@ -7,6 +7,7 @@
 
 ## Lately
 
+- 2026-11-28 Woke again for the same quest (waiting on 2 agents between turns). Told it once more to finish and commit.
 - 2026-11-28 "Slim AGENTS.md to under 120 lines" stopped mid-task (528 lines, doc moves uncommitted). Told it to finish, lint, commit, mark done.
 
 - 2026-10-27 Round (human left): only open quest is the GA4 check, parked until 2026-10-29. Nothing to do.
