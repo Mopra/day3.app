@@ -66,9 +66,6 @@ costs, and how every feature behaves. Read it before the code.
 | **App** | [go.day3.app](https://go.day3.app): sign in, write campaigns, send email | [Repo](https://github.com/Mopra/day3.app) |
 | **Documentation** | [docs.day3.app](https://docs.day3.app): API reference, guides, webhooks, MCP | [Repo](https://github.com/Mopra/docs.day3.app) |
 
-Built by [Pradsgaard Labs](https://pradsgaardlabs.com). Also from the same
-workshop: [exit1.dev](https://github.com/Mopra/exit1.dev), uptime monitoring.
-
 ## Local development
 
 ```bash
@@ -206,3 +203,11 @@ self-hosting is not permitted without written permission. See the AI training
 permission section above for the carve-out that applies to AI and ML use.
 
 For licensing inquiries: hello@day3.app
+
+## Made by Pradsgaard Labs
+
+exit1, Day3 and nvoke are made by Pradsgaard Labs, a small software studio in Denmark.
+
+- **exit1** ([exit1.dev](https://exit1.dev), [GitHub](https://github.com/Mopra/exit1.dev)): uptime monitoring for websites, APIs and servers.
+- **Day3** ([day3.app](https://day3.app), [GitHub](https://github.com/Mopra/day3.app)): marketing and transactional email for small SaaS teams, billed by sends.
+- **nvoke** ([nvoke.run](https://nvoke.run), [GitHub](https://github.com/Mopra/nvoke.run)): a lead finder for companies and the contact details they publish on their own websites.
