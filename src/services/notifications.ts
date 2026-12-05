@@ -5,10 +5,14 @@ import {
   accounts,
   campaignRecipients,
   notifications,
+  sendingDomains,
   type Account,
   type NotificationKind,
 } from "../db/schema";
 import { emailProviderFromEnv } from "../email/factory";
+import { logger } from "../lib/logger";
+import { isReservedSendingDomain } from "./domain-ownership";
+import { sharedSandboxDomain } from "./shared-domain";
 import { newId, nowIso } from "../lib/ids";
 
 // Account-level notifications: things a user must learn about even with the tab
@@ -36,7 +40,63 @@ export type NotifyInput = {
   // Sender name on the email. Defaults to "Day3"; texts written as "I" (the
   // reputation notices in health.ts) name the person so the voice has one.
   fromName?: string;
+  // The sending domain a domain-status notification is about. Required for the
+  // DOMAIN_STATUS_KINDS: see domainNotificationBlocked().
+  domain?: { domain: string; shared: boolean };
 };
+
+// Notifications about the state of a sending domain. A tenant must never get
+// one about a domain that is not theirs to fix.
+const DOMAIN_STATUS_KINDS: ReadonlySet<NotificationKind> = new Set<NotificationKind>([
+  "domain_verified",
+  "domain_verification_lost",
+  "domain_return_path_lost",
+]);
+
+// The last line of defence for Day3's own domains.
+//
+// In December 2026 the verified patrol treated the shared sandbox rows like
+// customer rows while the shared identity's DKIM was briefly pending, and 22
+// workspaces were emailed that sandbox.day3.app "has stopped working" and that
+// they should fix DNS records they do not have. The sweeps now exclude shared
+// rows, but a filter in a caller is one forgotten WHERE clause from the same
+// mail going out again. So the refusal lives HERE, in the one function that
+// writes and emails every notification, and it fails closed:
+//
+//   - a domain-status notification must say which domain it is about (the
+//     `domain` field, or a ctaHref of /domains/<id> that resolves to a row of
+//     this account). If it cannot be told, nothing is sent;
+//   - nothing is sent for a shared row, for the shared sandbox domain by name,
+//     or for any reserved name (isReservedSendingDomain).
+//
+// Returns the reason it refused, or null when the notification may go out.
+async function domainNotificationBlocked(
+  db: Db,
+  account: Account,
+  input: NotifyInput,
+): Promise<string | null> {
+  if (!DOMAIN_STATUS_KINDS.has(input.kind)) return null;
+
+  const subjects: { domain: string; shared: boolean }[] = [];
+  if (input.domain) subjects.push(input.domain);
+  const id = input.ctaHref?.match(/^\/domains\/([^/?#]+)/)?.[1];
+  if (id) {
+    const row = await db.query.sendingDomains.findFirst({
+      where: and(eq(sendingDomains.id, id), eq(sendingDomains.accountId, account.id)),
+    });
+    if (row) subjects.push(row);
+  }
+  if (subjects.length === 0) return "the domain it is about could not be identified";
+
+  const sharedName = sharedSandboxDomain();
+  for (const subject of subjects) {
+    const name = subject.domain.trim().toLowerCase();
+    if (subject.shared) return "the row is the shared sandbox row";
+    if (sharedName && name === sharedName) return "the domain is the shared sandbox domain";
+    if (isReservedSendingDomain(name)) return "the domain is reserved";
+  }
+  return null;
+}
 
 function escapeHtml(value: string): string {
   return value
@@ -88,6 +148,27 @@ async function adminEmails(db: Db, accountId: string): Promise<string[]> {
 }
 
 export async function notifyAccount(db: Db, account: Account, input: NotifyInput): Promise<void> {
+  // Before anything is written or sent. If the check itself fails, a
+  // domain-status notification is dropped rather than risked.
+  try {
+    const blocked = await domainNotificationBlocked(db, account, input);
+    if (blocked) {
+      logger.warn("notification suppressed: domain-status notice about a domain the tenant does not own", {
+        accountId: account.id,
+        kind: input.kind,
+        reason: blocked,
+      });
+      return;
+    }
+  } catch (err) {
+    logger.warn("notification suppressed: the domain check failed", {
+      accountId: account.id,
+      kind: input.kind,
+      error: err instanceof Error ? err.message : String(err),
+    });
+    return;
+  }
+
   // 1. Persist the in-app row first — it's the durable record even if email fails.
   try {
     await db.insert(notifications).values({
