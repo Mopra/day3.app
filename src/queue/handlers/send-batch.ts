@@ -726,10 +726,17 @@ async function sendToClaimed(
       } else if (result.error?.startsWith(E_SENDER_NOT_VERIFIED)) {
         handedOff = false; // provider rejected — identity not verified
         await unlockRecipients(db, claimed.slice(index).map((r) => r.id));
+        // Not the shared sandbox row: its identity is Day3's to fix, and the
+        // tenant could never bring a failed shared row back.
         await db
           .update(sendingDomains)
           .set({ verificationStatus: "failed", updatedAt: nowIso() })
-          .where(eq(sendingDomains.id, campaign.sendingDomainId));
+          .where(
+            and(
+              eq(sendingDomains.id, campaign.sendingDomainId),
+              eq(sendingDomains.shared, false),
+            ),
+          );
         await pauseAndNotify(
           db,
           campaign,

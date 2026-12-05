@@ -8,6 +8,7 @@ import { logJob } from "@/lib/job-log";
 import { parseDnsRecords } from "@/lib/domain";
 import { findZone, writeRecords } from "@/services/cloudflare-dns";
 import { CloudflareReauthRequiredError, getValidAccessToken } from "@/services/cloudflare-oauth";
+import { identityRowFields, prepareOwnership } from "@/services/domain-ownership";
 import { getDomainIdentity } from "@/services/ses-identity";
 
 // Write this domain's verification records into the customer's Cloudflare zone
@@ -19,7 +20,8 @@ export const POST = route<{ params: Promise<{ id: string }> }>(async (_req, { pa
   const { db, account } = await requireAccount();
 
   const domain = await findDomain(db, account.id, id);
-  if (!domain) throw new HttpError(404, "Not found");
+  // Never the shared sandbox row: its identity and its DNS are Day3's.
+  if (!domain || domain.shared) throw new HttpError(404, "Not found");
 
   const integration = await db.query.dnsIntegrations.findFirst({
     where: and(eq(dnsIntegrations.accountId, account.id), eq(dnsIntegrations.provider, "cloudflare")),
@@ -32,18 +34,20 @@ export const POST = route<{ params: Promise<{ id: string }> }>(async (_req, { pa
   if (records.length === 0 && region && domain.provider === "ses") {
     try {
       const state = await getDomainIdentity(domain.domain, region);
+      const fields = identityRowFields(await prepareOwnership(db, domain), state);
       await db
         .update(sendingDomains)
-        .set({
-          verificationStatus: state.verificationStatus,
-          dkimStatus: state.dkimStatus,
-          mailFromDomain: state.mailFromDomain,
-          mailFromStatus: state.mailFromStatus,
-          dnsRecordsJson: JSON.stringify(state.records),
-          updatedAt: nowIso(),
-        })
-        .where(eq(sendingDomains.id, domain.id));
-      records = state.records;
+        // Through the one shared mapping, so a pending ownership challenge
+        // holds the row at pending and its TXT is written with the rest.
+        .set({ ...fields, updatedAt: nowIso() })
+        .where(
+          and(
+            eq(sendingDomains.id, domain.id),
+            eq(sendingDomains.accountId, account.id),
+            eq(sendingDomains.shared, false),
+          ),
+        );
+      records = parseDnsRecords(fields.dnsRecordsJson);
     } catch (err) {
       console.error("[domains] auto-configure: SES record fetch failed", err);
     }

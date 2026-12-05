@@ -75,6 +75,12 @@ const fullSchema = z.object({
   // with an empty footer line. Fail the boot instead.
   SHARED_SANDBOX_DOMAIN: z.string().optional(),
   DAY3_POSTAL_ADDRESS: z.string().optional(),
+  // Comma-separated domains whose SES identities belong to Day3 and exist with
+  // no sending_domains row (services/domain-ownership.ts). A tenant cannot add
+  // them or any subdomain of them, and no identity teardown will delete them.
+  // day3.app, the shared sandbox domain and the support From domains are
+  // reserved without being listed. Set it on both tiers.
+  RESERVED_SENDING_DOMAINS: z.string().optional(),
   // --- AI (OpenRouter) — OPTIONAL. Powers the campaign drafting/assist helpers.
   // When OPENROUTER_API_KEY is unset, the AI features are hidden and the app runs
   // exactly as before (the assist routes return 503), so this is never required
@@ -111,6 +117,7 @@ const workerSchema = fullSchema.pick({
   // is the tier that actually needs the shared domain's postal address.
   SHARED_SANDBOX_DOMAIN: true,
   DAY3_POSTAL_ADDRESS: true,
+  RESERVED_SENDING_DOMAINS: true,
   AI_REVIEW_MODE: true,
   OPENROUTER_API_KEY: true,
   OPENROUTER_RISK_MODEL: true,

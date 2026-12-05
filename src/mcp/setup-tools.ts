@@ -8,7 +8,7 @@ import { newId, nowIso } from "../lib/ids";
 import { parseDnsRecords } from "../lib/domain";
 import { formsBaseUrl, hostedFormUrl } from "../lib/public-url";
 import { computeOnboardingState } from "../services/onboarding";
-import { addSendingDomain, recheckSendingDomain } from "../services/domain-setup";
+import { addSendingDomain, CreateDomainSchema, recheckSendingDomain } from "../services/domain-setup";
 import { createSignupForm, CreateFormSchema } from "../services/form-setup";
 import type { McpContext } from "./auth";
 import type { Tool } from "./protocol";
@@ -47,6 +47,7 @@ function serializeDomain(d: SendingDomain) {
       ...(r.priority !== undefined ? { priority: r.priority } : {}),
       required: r.required,
       purpose: r.description ?? null,
+      ...(r.note ? { note: r.note } : {}),
     })),
   };
 }
@@ -145,11 +146,14 @@ export const SETUP_TOOLS: Tool<Ctx>[] = [
       additionalProperties: false,
     },
     handler: async (args, { db, account }) => {
-      const row = await addSendingDomain(db, account.id, {
-        domain: parse(z.string().trim().toLowerCase(), args.domain),
-        fromName: parse(z.string().trim().min(1).max(100), args.from_name),
-        fromEmail: parse(z.email().toLowerCase(), args.from_email),
+      // The same schema as POST /api/domains, so the two front doors accept
+      // exactly the same names.
+      const input = parse(CreateDomainSchema, {
+        domain: args.domain,
+        fromName: args.from_name,
+        fromEmail: args.from_email,
       });
+      const row = await addSendingDomain(db, account.id, input);
       return serializeDomain(row);
     },
   },

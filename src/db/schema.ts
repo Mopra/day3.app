@@ -141,6 +141,16 @@ export const sendingDomains = pgTable(
     dnsAutoConfigured: boolean("dns_auto_configured").notNull().default(false),
     dnsWriteError: text("dns_write_error"),
 
+    // Ownership challenge (services/domain-ownership.ts). Set when the domain
+    // was added while its DKIM records were already live in DNS, which means
+    // they were published for an earlier holder and prove nothing about this
+    // one. While a token is set and ownership_verified_at is null the row can
+    // never become verified, whatever SES reports: the customer must first
+    // publish TXT _day3-challenge.<domain> = day3-verify=<token>. Both null on
+    // every row that never needed a challenge.
+    ownershipToken: text("ownership_token"),
+    ownershipVerifiedAt: tstz("ownership_verified_at"),
+
     adminOverrideVerified: boolean("admin_override_verified").notNull().default(false),
 
     // Stamped when the domain is banned platform-wide for abuse

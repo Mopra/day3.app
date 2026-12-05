@@ -3,6 +3,7 @@ import { route, json, HttpError } from "@/api/http";
 import { requireAccount } from "@/api/context";
 import { findDomain } from "@/api/finders";
 import { campaigns, sendingDomains } from "@/db/schema";
+import { releaseDomainIdentity } from "@/services/ses-identity";
 
 export const GET = route<{ params: Promise<{ id: string }> }>(async (_req, { params }) => {
   const { id } = await params;
@@ -20,7 +21,9 @@ export const DELETE = route<{ params: Promise<{ id: string }> }>(async (_req, { 
   const { id } = await params;
   const { db, account } = await requireAccount();
   const domain = await findDomain(db, account.id, id);
-  if (!domain) throw new HttpError(404, "Not found");
+  // The shared sandbox row is Day3's, not the tenant's: it is hidden from the
+  // domain list and cannot be removed, by id or otherwise.
+  if (!domain || domain.shared) throw new HttpError(404, "Not found");
 
   // A paused account keeps its domains. Deleting a row is what frees the name
   // for a NEW account (ownership is "does any row hold it"), and a paused
@@ -47,9 +50,13 @@ export const DELETE = route<{ params: Promise<{ id: string }> }>(async (_req, { 
     throw new HttpError(409, "A campaign is currently using this domain. Finish or pause it first.");
   }
 
-  // We delete only our record. The SES identity is intentionally left in place:
-  // it may be shared by another account that added the same domain, and it is
-  // re-created idempotently if the domain is added again.
+  // Delete our record first, then release the SES identity. Leaving the
+  // identity behind would keep the old DKIM tokens alive in SES while their
+  // CNAMEs are still published, ready for whoever adds the name next. The
+  // helper skips the delete when another account still holds the same domain
+  // and when the name is reserved, and it never throws: a failed release only
+  // leaves an orphan, which the next add of the name resets.
   await db.delete(sendingDomains).where(eq(sendingDomains.id, domain.id));
+  await releaseDomainIdentity(db, domain.domain);
   return json({ ok: true });
 });

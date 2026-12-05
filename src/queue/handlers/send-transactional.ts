@@ -296,7 +296,9 @@ export async function sendTransactionalEmail(
   }
 
   // Terminal failure. A sender-identity rejection also flips the domain's
-  // verification status so the dashboard tells the user what broke.
+  // verification status so the dashboard tells the user what broke. Never the
+  // shared sandbox row: that identity is Day3's to fix, the tenant has no way
+  // to re-verify it, and a failed row would lock them out of it for good.
   if (result.error?.startsWith(E_SENDER_NOT_VERIFIED)) {
     await db
       .update(sendingDomains)
@@ -305,6 +307,7 @@ export async function sendTransactionalEmail(
         and(
           eq(sendingDomains.accountId, account.id),
           eq(sendingDomains.domain, emailDomain(email.fromEmail)),
+          eq(sendingDomains.shared, false),
         ),
       );
   }

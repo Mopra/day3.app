@@ -16,12 +16,19 @@ import { campaignContentError, campaignSendGateError } from "../api/campaigns";
 import { nowIso } from "../lib/ids";
 import { DOMAIN_RECHECK_WINDOW_DAYS } from "../lib/domain";
 import { logJob } from "../lib/job-log";
+import { logger } from "../lib/logger";
+import { identityRowFields, prepareOwnership } from "../services/domain-ownership";
+import { sharedSandboxDomain } from "../services/shared-domain";
 import { enforceAccountHealth } from "../services/health";
 import { notifyAccount, notifyCampaignSent } from "../services/notifications";
 import { checkSendEligibility } from "../services/plans";
 import { releaseReservation } from "../services/quota";
 import { rampRemaining } from "../services/send-ramp";
-import { getDomainIdentity, type DomainIdentityState } from "../services/ses-identity";
+import {
+  getDomainIdentity,
+  isIdentityNotFound,
+  type DomainIdentityState,
+} from "../services/ses-identity";
 import { TRANSACTIONAL_BODY_RETENTION_DAYS } from "../services/transactional";
 import { WEBHOOK_STUCK_LOCK_MS } from "../services/webhooks";
 import type { SendBudget } from "../email/send-budget";
@@ -808,24 +815,129 @@ export type DomainIdentityFetcher = (domain: string) => Promise<DomainIdentitySt
 // The identity fields a re-check can move, and the row shape holding them. Both
 // sweeps share these so "something changed" means the same thing in each, and so
 // a field added to one write cannot be forgotten in the other.
+//
+// What gets written is always identityRowFields() (services/domain-ownership.ts),
+// never the raw SES state: that function is what holds a row at pending while
+// its ownership challenge is unanswered. "Moved" is judged on those fields for
+// the same reason, or a challenged row SES calls verified would be rewritten on
+// every sweep.
 type IdentityRow = { verificationStatus: string; dkimStatus: string; mailFromStatus: string };
 
-function identityMoved(row: IdentityRow, state: DomainIdentityState): boolean {
+function identityMoved(row: IdentityRow, fields: IdentityRow): boolean {
   return (
-    state.verificationStatus !== row.verificationStatus ||
-    state.dkimStatus !== row.dkimStatus ||
-    state.mailFromStatus !== row.mailFromStatus
+    fields.verificationStatus !== row.verificationStatus ||
+    fields.dkimStatus !== row.dkimStatus ||
+    fields.mailFromStatus !== row.mailFromStatus
   );
 }
 
-function identityFields(state: DomainIdentityState) {
-  return {
-    verificationStatus: state.verificationStatus,
-    dkimStatus: state.dkimStatus,
-    mailFromDomain: state.mailFromDomain,
-    mailFromStatus: state.mailFromStatus,
-    dnsRecordsJson: JSON.stringify(state.records),
-  };
+// SES has no identity for this row's domain. That is not a transient error to
+// log and retry: the identity was deleted (released, or removed by hand) and
+// will never verify, so the row is downgraded to failed, the same terminal
+// state a domain reaches when SES gives up on its DKIM records. The way back is
+// to remove the domain and add it again, which issues fresh records.
+//
+// lastCheckedAt is stamped like on every other read, or the row would stay at
+// the head of the least-recently-checked batch forever. Claimed on the status
+// we read, so two sweeps cannot both announce it. Returns whether this call
+// made the transition. provider_identity_id is cleared as the mark of "no
+// identity behind this row", which the setup guide reads to stop offering a
+// retry that cannot work.
+//
+// Never called straight from a sweep's loop: see identitiesGone() below.
+async function markIdentityGone(
+  db: Db,
+  domain: { id: string; verificationStatus: string },
+): Promise<boolean> {
+  const now = nowIso();
+  const claimed = await db
+    .update(sendingDomains)
+    .set({
+      verificationStatus: "failed",
+      dkimStatus: "failed",
+      providerIdentityId: null,
+      lastCheckedAt: now,
+      updatedAt: now,
+    })
+    .where(
+      and(
+        eq(sendingDomains.id, domain.id),
+        eq(sendingDomains.verificationStatus, domain.verificationStatus),
+        // Belt and braces: both sweeps already exclude shared rows.
+        eq(sendingDomains.shared, false),
+      ),
+    )
+    .returning({ id: sendingDomains.id });
+  return claimed.length > 0;
+}
+
+// One missing identity is a fact about that domain. Several in one run are far
+// more likely a fact about US: a worker pointed at the wrong region or the wrong
+// AWS account gets NotFound for every row, and would otherwise mark every
+// verified domain failed and email each customer about it. So a sweep collects
+// its NotFound rows and decides once, at the end. Above the limit it writes
+// nothing for any of them (not even last_checked_at), notifies nobody, and logs
+// one error for the operator.
+export const IDENTITY_GONE_MAX_PER_SWEEP = 2;
+
+function identitiesGone<T extends { domain: string }>(sweep: string, gone: T[]): T[] {
+  if (gone.length <= IDENTITY_GONE_MAX_PER_SWEEP) return gone;
+  logger.error(
+    "domain sweep: SES has no identity for several rows in one run, so none were downgraded. " +
+      "Suspect a wrong AWS region or account in this worker",
+    { sweep, count: gone.length, sample: gone.slice(0, 5).map((d) => d.domain) },
+  );
+  return [];
+}
+
+// The shared sandbox identity is watched here, for the OPERATOR, and nowhere
+// else. No tenant row is touched and no tenant is told: they cannot fix it. But
+// it must not go unnoticed either, so when SES has no identity for the shared
+// domain, or does not call it verified, the error sink is paged
+// (logger.reportError, the same channel dead-lettered jobs and 500s use; see
+// docs/health-monitoring.md). At most once per SHARED_IDENTITY_ALERT_EVERY_HOURS,
+// kept in job_logs so a worker restart does not reset it. Returns whether an
+// alert was raised.
+export const SHARED_IDENTITY_ALERT = "shared sandbox SES identity is not verified";
+const SHARED_IDENTITY_ALERT_EVERY_HOURS = 6;
+
+export async function checkSharedIdentity(
+  db: Db,
+  fetchIdentity: DomainIdentityFetcher | null,
+): Promise<boolean> {
+  const domain = sharedSandboxDomain();
+  if (!domain || !fetchIdentity) return false;
+
+  let problem: string | null = null;
+  try {
+    const state = await fetchIdentity(domain);
+    if (!state.verified) problem = `not verified (dkim ${state.dkimStatus})`;
+  } catch (err) {
+    // Only a definite answer pages. A throttle or a network blip is not news.
+    if (!isIdentityNotFound(err)) throw err;
+    problem = "identity not found";
+  }
+  if (!problem) return false;
+
+  const since = new Date(Date.now() - SHARED_IDENTITY_ALERT_EVERY_HOURS * 3600_000).toISOString();
+  const [recent] = await db
+    .select({ id: jobLogs.id })
+    .from(jobLogs)
+    .where(and(eq(jobLogs.jobType, "shared_identity_alert"), gt(jobLogs.createdAt, since)))
+    .limit(1);
+  if (recent) return false;
+
+  await logJob(db, {
+    jobType: "shared_identity_alert",
+    status: "failed",
+    error: problem,
+    payload: { domain },
+  });
+  await logger.reportError(SHARED_IDENTITY_ALERT, new Error(`${domain}: ${problem}`), {
+    domain,
+    problem,
+  });
+  return true;
 }
 
 // Sync domains still waiting on SES verification into our DB, so a domain
@@ -850,6 +962,8 @@ export async function recheckPendingDomains(
       and(
         eq(sendingDomains.verificationStatus, "pending"),
         eq(sendingDomains.provider, "ses"),
+        // The shared sandbox row is never ours to re-read per tenant.
+        eq(sendingDomains.shared, false),
         isNotNull(sendingDomains.dnsRecordsJson),
         gt(sendingDomains.updatedAt, cutoff),
       ),
@@ -874,14 +988,24 @@ export async function recheckPendingDomains(
   };
 
   let verified = 0;
+  const gone: typeof pending = [];
   for (const domain of pending) {
     try {
       const state = await fetchIdentity(domain.domain);
+      // Ownership is settled BEFORE any status is mapped. A token-less row that
+      // has sat unverified past its grace period gets its challenge here (the
+      // DKIM tokens are deterministic, so the real owner republishing them
+      // later must not verify somebody else's stale row), and a row with a
+      // pending challenge gets its TXT looked up, so it verifies in the
+      // background like any other domain once everything is published.
+      const owned = await prepareOwnership(db, domain);
+      const fields = identityRowFields(owned, state);
       const now = nowIso();
       // Persist on any meaningful change: verification/DKIM (the gate) or the
       // optional Return-Path (mailFromStatus), so the setup guide reflects the
-      // latest SES state even when only deliverability moved.
-      if (identityMoved(domain, state)) {
+      // latest SES state even when only deliverability moved. A challenge that
+      // was just answered counts too: the record list no longer carries it.
+      if (identityMoved(domain, fields) || owned !== domain) {
         // Claim the transition on the status we read, exactly as the verified
         // sweep does. The notification below is the user-visible half of this
         // write: a concurrent sweep that already applied the same move must not
@@ -889,17 +1013,18 @@ export async function recheckPendingDomains(
         // verified must not announce it at all.
         const claimed = await db
           .update(sendingDomains)
-          .set({ ...identityFields(state), lastCheckedAt: now, updatedAt: now })
+          .set({ ...fields, lastCheckedAt: now, updatedAt: now })
           .where(
             and(
               eq(sendingDomains.id, domain.id),
               eq(sendingDomains.verificationStatus, domain.verificationStatus),
+              eq(sendingDomains.shared, false),
             ),
           )
           .returning({ id: sendingDomains.id });
         if (claimed.length === 0) continue;
 
-        if (state.verificationStatus === "verified") {
+        if (fields.verificationStatus === "verified") {
           verified += 1;
           // The whole promise of the setup guide's background re-check is that
           // you can paste the records and walk away. Nothing kept that promise
@@ -908,6 +1033,7 @@ export async function recheckPendingDomains(
           if (account) {
             await notifyAccount(db, account, {
               kind: "domain_verified",
+              domain,
               title: `${domain.domain} is verified`,
               body:
                 "Your DNS records checked out, so email can now go out from this domain. " +
@@ -926,9 +1052,20 @@ export async function recheckPendingDomains(
           .where(eq(sendingDomains.id, domain.id));
       }
     } catch (err) {
+      if (isIdentityNotFound(err)) {
+        gone.push(domain);
+        continue;
+      }
       // One bad domain must not abort the sweep.
       console.error(`[cron] domain re-check failed for ${domain.domain}:`, err);
     }
+  }
+  // Nothing to announce for these: the domain never worked, and the setup page
+  // now shows it as failed.
+  for (const domain of identitiesGone("pending", gone)) {
+    await markIdentityGone(db, domain).catch((inner) =>
+      console.error(`[cron] domain downgrade failed for ${domain.domain}:`, inner),
+    );
   }
   return verified;
 }
@@ -971,9 +1108,15 @@ export async function recheckVerifiedDomains(
         // that row (testing, a manual rescue), so polling it would only produce
         // noise and a notification nobody can act on.
         eq(sendingDomains.adminOverrideVerified, false),
-        // A banned row has had its SES identity deleted on purpose. Re-reading
-        // it only yields NotFound errors in the log and a "verification lost"
-        // notification to the account we banned.
+        // The shared sandbox row is one Day3-owned identity behind a row on
+        // every account. If it ever regressed, a per-tenant patrol would
+        // downgrade thousands of rows and tell every tenant to fix DNS they do
+        // not have. Its health is the operator's to watch.
+        eq(sendingDomains.shared, false),
+        // A banned row may have had its SES identity deleted on purpose. A
+        // missing identity downgrades the row and notifies its account (see
+        // markIdentityGone), which is not what we want to send someone we
+        // banned.
         isNull(sendingDomains.blockedAt),
         or(isNull(sendingDomains.lastCheckedAt), lt(sendingDomains.lastCheckedAt, due)),
       ),
@@ -996,12 +1139,14 @@ export async function recheckVerifiedDomains(
   };
 
   let regressions = 0;
+  const gone: typeof rows = [];
   for (const domain of rows) {
     try {
       const state = await fetchIdentity(domain.domain);
+      const fields = identityRowFields(domain, state);
       const now = nowIso();
 
-      if (!identityMoved(domain, state)) {
+      if (!identityMoved(domain, fields)) {
         await db
           .update(sendingDomains)
           .set({ lastCheckedAt: now })
@@ -1014,18 +1159,19 @@ export async function recheckVerifiedDomains(
       // applied the same regression must not raise it a second time.
       const claimed = await db
         .update(sendingDomains)
-        .set({ ...identityFields(state), lastCheckedAt: now, updatedAt: now })
+        .set({ ...fields, lastCheckedAt: now, updatedAt: now })
         .where(
           and(
             eq(sendingDomains.id, domain.id),
             eq(sendingDomains.verificationStatus, domain.verificationStatus),
             eq(sendingDomains.mailFromStatus, domain.mailFromStatus),
+            eq(sendingDomains.shared, false),
           ),
         )
         .returning({ id: sendingDomains.id });
       if (claimed.length === 0) continue;
 
-      const lostVerification = state.verificationStatus !== "verified";
+      const lostVerification = fields.verificationStatus !== "verified";
       // Only a Return-Path that WAS live can be lost. A domain that never
       // published the MX is not regressing, it just never finished the optional
       // step, and the setup guide already says so in place.
@@ -1050,6 +1196,7 @@ export async function recheckVerifiedDomains(
         lostVerification
           ? {
               kind: "domain_verification_lost",
+              domain,
               title: `Sending from ${domain.domain} has stopped working`,
               body:
                 "Amazon no longer verifies this domain, which almost always means its DKIM records were changed or removed at your DNS host. " +
@@ -1059,6 +1206,7 @@ export async function recheckVerifiedDomains(
             }
           : {
               kind: "domain_return_path_lost",
+              domain,
               title: `${domain.domain} lost its Return-Path record`,
               body:
                 `Your email still goes out, but the MX record for ${domain.mailFromDomain ?? `send.${domain.domain}`} stopped answering, ` +
@@ -1068,8 +1216,32 @@ export async function recheckVerifiedDomains(
             },
       );
     } catch (err) {
+      if (isIdentityNotFound(err)) {
+        gone.push(domain);
+        continue;
+      }
       // One bad domain must not abort the sweep.
       console.error(`[cron] verified domain re-check failed for ${domain.domain}:`, err);
+    }
+  }
+  for (const domain of identitiesGone("verified", gone)) {
+    try {
+      if (!(await markIdentityGone(db, domain))) continue;
+      regressions += 1;
+      const account = await accountFor(domain.accountId);
+      if (!account) continue;
+      await notifyAccount(db, account, {
+        kind: "domain_verification_lost",
+        domain,
+        title: `Sending from ${domain.domain} has stopped working`,
+        body:
+          "This domain is no longer registered with our email provider, so email from this address will fail. " +
+          "Remove the domain and add it again, then check that the DNS records it lists are in place at your DNS host.",
+        ctaHref: `/domains/${domain.id}`,
+        ctaLabel: "See the domain",
+      });
+    } catch (inner) {
+      console.error(`[cron] verified domain downgrade failed for ${domain.domain}:`, inner);
     }
   }
   return regressions;
@@ -1192,6 +1364,7 @@ export async function runScheduledSweeps(deps: CronDeps, now: Date = new Date())
   // there and could have quietly regressed since.
   const region = process.env.AWS_REGION;
   const fetchIdentity = region ? (domain: string) => getDomainIdentity(domain, region) : null;
+  await stage("shared_identity", () => checkSharedIdentity(db, fetchIdentity));
   const domainsVerified = (await stage("domain_recheck", () => recheckPendingDomains(db, fetchIdentity))) ?? 0;
   const domainsRegressed =
     (await stage("domain_recheck_verified", () => recheckVerifiedDomains(db, fetchIdentity))) ?? 0;

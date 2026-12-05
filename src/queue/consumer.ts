@@ -130,7 +130,6 @@ async function dispatchQueueMessage(message: QueueMessage, deps: QueueDeps): Pro
     case "purge_account":
       return purgeAccount(message, {
         db,
-        emailProvider: deps.emailProvider,
         store: deps.store,
       });
     case "deliver_webhook":

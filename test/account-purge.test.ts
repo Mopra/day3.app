@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { eq } from "drizzle-orm";
 import type { PgColumn, PgTable } from "drizzle-orm/pg-core";
 import type { Db } from "../src/db/client";
@@ -32,9 +32,16 @@ import {
   removeMembershipAndMaybePurge,
 } from "../src/services/accounts";
 import { addSuppression } from "../src/services/suppression";
-import type { EmailProvider, SendEmailResult } from "../src/email/provider";
 import type { ObjectStore } from "../src/lib/storage";
+import { fakeSes } from "./fake-ses";
 import { testDb, seedAccount, seedDomain, seedAudience, FakeQueue } from "./helpers";
+
+// The purge releases identities through services/ses-identity.ts, which talks
+// to SES directly. Give it the in-memory one.
+vi.mock("@aws-sdk/client-sesv2", async (importOriginal) => {
+  const { sesModuleMock } = await import("./fake-ses");
+  return sesModuleMock(await importOriginal<typeof import("@aws-sdk/client-sesv2")>());
+});
 
 // Seeds exactly one row in every account-scoped table for `accountId`, so a purge
 // can be asserted to leave nothing behind. Returns nothing — the assertions
@@ -173,22 +180,26 @@ describe("purgeAccountData", () => {
 });
 
 describe("purgeAccount handler", () => {
+  afterEach(() => {
+    delete process.env.AWS_REGION;
+    fakeSes.reset();
+  });
+
   it("erases the DB and tears down SES identities + storage best-effort", async () => {
+    process.env.AWS_REGION = "eu-central-1";
     const db = await testDb();
     const account = await seedAccount(db);
+    const bystander = await seedAccount(db);
     await seedDomain(db, account.id, { domain: "a.test.co" });
     await seedDomain(db, account.id, { domain: "b.test.co" });
+    // The shared sandbox row every account carries, and a domain a second
+    // account also holds: neither identity is this purge's to delete.
+    await seedDomain(db, account.id, { domain: "sandbox.test.co", shared: true });
+    await seedDomain(db, account.id, { domain: "both.test.co" });
+    await seedDomain(db, bystander.id, { domain: "both.test.co" });
+    for (const d of ["a.test.co", "b.test.co", "sandbox.test.co", "both.test.co"]) fakeSes.seed(d, true);
 
-    const deletedIdentities: string[] = [];
     const purgedStorage: string[] = [];
-    const provider: EmailProvider = {
-      async send(): Promise<SendEmailResult> {
-        return { provider: "mock", status: "sent" };
-      },
-      async deleteIdentity(identity) {
-        deletedIdentities.push(identity);
-      },
-    };
     const store: ObjectStore = {
       async get() {
         return null;
@@ -198,26 +209,21 @@ describe("purgeAccount handler", () => {
       },
     };
 
-    await purgeAccount({ accountId: account.id }, { db, emailProvider: provider, store });
+    await purgeAccount({ accountId: account.id }, { db, store });
 
     expect(await db.select().from(accounts).where(eq(accounts.id, account.id))).toHaveLength(0);
-    expect(deletedIdentities.sort()).toEqual(["a.test.co", "b.test.co"]);
+    expect([...fakeSes.identities.keys()].sort()).toEqual(["both.test.co", "sandbox.test.co"]);
+    expect(fakeSes.calls.sort()).toEqual(["delete a.test.co", "delete b.test.co"]);
     expect(purgedStorage).toEqual([account.id]);
   });
 
   it("still erases the DB when external teardown throws", async () => {
+    process.env.AWS_REGION = "eu-central-1";
     const db = await testDb();
     const account = await seedAccount(db);
     await seedDomain(db, account.id);
-
-    const provider: EmailProvider = {
-      async send(): Promise<SendEmailResult> {
-        return { provider: "mock", status: "sent" };
-      },
-      async deleteIdentity() {
-        throw new Error("SES down");
-      },
-    };
+    fakeSes.seed("updates.test.co", true);
+    fakeSes.failing.add("delete");
     const store: ObjectStore = {
       async get() {
         return null;
@@ -228,7 +234,7 @@ describe("purgeAccount handler", () => {
     };
 
     await expect(
-      purgeAccount({ accountId: account.id }, { db, emailProvider: provider, store }),
+      purgeAccount({ accountId: account.id }, { db, store }),
     ).resolves.toBeUndefined();
     expect(await db.select().from(accounts).where(eq(accounts.id, account.id))).toHaveLength(0);
   });

@@ -8,7 +8,7 @@
 > **Keep it current.** This document MUST be updated whenever a feature, flow,
 > price, limit, or integration changes. See [Maintaining this document](#maintaining-this-document).
 >
-> Last verified against the codebase: **2026-10-27**.
+> Last verified against the codebase: **2026-12-04**.
 
 ---
 
@@ -681,6 +681,19 @@ other. Each domain still opens to its own detail page.
   the new row verified with no DNS proof — letting its owner send DKIM-signed,
   DMARC-aligned mail as the other tenant. Adding an already-claimed domain is a
   409, whoever holds it.
+- **Removing a domain frees it completely.** The SES identity is deleted along
+  with the row (unless another of the owner's accounts still holds the same
+  domain), on a manual removal and when an account is deleted.
+- **Re-adding a domain that was set up before needs one extra DNS record.** If a
+  domain's DKIM records are already live when it is added (it was used on Day3
+  before, by this account or another), those records do not prove the new
+  account controls it. The setup guide then lists one more record, a TXT at
+  `_day3-challenge.<domain>`, and the domain stays pending until it is
+  published. Cloudflare one-click setup writes it with the others. A domain
+  that has never been set up is unaffected, unless it is still unverified 72
+  hours after it was added: then it is asked for the same record.
+- **Day3's own domains cannot be added** (`day3.app` and its subdomains, the
+  shared test-address domain, the support From domain).
 - **Auto-check / manual recheck** of verification status.
 - **Recovery from a timed-out verification.** SES stops watching for the DKIM
   records 72 hours after a domain is added and then reports a permanent failure.

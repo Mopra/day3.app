@@ -202,6 +202,16 @@ export function DomainSetupGuide({
 
   const verifyRecords = records.filter((r) => (r.group ?? "verify") === "verify");
   const deliverabilityRecords = records.filter((r) => (r.group ?? "verify") === "deliverability");
+  // The ownership confirmation record, when this domain needs one. If it is the
+  // only required record still missing, the status says exactly that instead of
+  // sending the user off to re-check DKIM records that are fine.
+  const challengeRecord = verifyRecords.find((r) => r.name.startsWith("_day3-challenge."));
+  const dkimRecords = verifyRecords.filter((r) => r !== challengeRecord);
+  const onlyChallengeMissing =
+    !!challengeRecord &&
+    !resolvedByKey.get(recordKey(challengeRecord)) &&
+    dkimRecords.length > 0 &&
+    dkimRecords.every((r) => resolvedByKey.get(recordKey(r)));
   const dmarcRecords = deliverabilityRecords.filter((r) => r.name.startsWith("_dmarc"));
   const returnPathRecords = deliverabilityRecords.filter((r) => !r.name.startsWith("_dmarc"));
 
@@ -331,6 +341,7 @@ export function DomainSetupGuide({
               checking={checking}
               lastChecked={lastChecked}
               dnsResolved={dns.requiredResolved}
+              onlyChallengeMissing={onlyChallengeMissing}
               onCheck={() => check({ manual: true })}
             />
           </div>
@@ -739,6 +750,7 @@ function StatusHero({
   checking,
   lastChecked,
   dnsResolved,
+  onlyChallengeMissing,
   onCheck,
 }: {
   domain: SendingDomain;
@@ -747,6 +759,7 @@ function StatusHero({
   checking: boolean;
   lastChecked: Date | null;
   dnsResolved: boolean;
+  onlyChallengeMissing: boolean;
   onCheck: () => void;
 }) {
   if (state === "verified") {
@@ -784,6 +797,23 @@ function StatusHero({
           </Button>
         </div>
       </div>
+    );
+  }
+
+  // Failed because our email provider no longer has this domain at all (the
+  // cron sweep clears providerIdentityId when it finds that). A retry cannot
+  // bring it back, so do not offer one: the only way forward is to remove the
+  // domain and add it again.
+  if (state === "failed" && domain.providerIdentityId === null) {
+    return (
+      <StatusCard
+        tone="border-destructive/30 bg-destructive/5"
+        indicator={<AlertCircle className="size-5 shrink-0 text-destructive" />}
+        title="This domain needs to be added again"
+        body="Our email provider no longer has this domain on file, so checking again will not help. Remove the domain and add it again, then make sure the DNS records it lists are in place at your DNS host."
+        meta={lastChecked ? `Last checked ${ago(lastChecked)}` : null}
+        action={null}
+      />
     );
   }
 
@@ -846,16 +876,22 @@ function StatusHero({
           ? "Verification timed out. Ready to retry"
           : failed
             ? "We couldn't verify this domain yet"
-            : confirmed
-              ? "DNS records confirmed, finalizing"
-              : "Waiting for your DNS records"
+            : onlyChallengeMissing
+              ? "One record to go"
+              : confirmed
+                ? "DNS records confirmed, finalizing"
+                : "Waiting for your DNS records"
       }
       body={
         windowClosed
           ? "Your DKIM records are live and correct. They just went up after our email provider's verification window had closed, so it stopped listening. Retry now to reopen it: your records stay exactly as they are, and verification usually completes within a minute."
           : failed
-            ? "We can't see your DKIM records in public DNS yet. Open step 1 to compare them against what's at your DNS host, then retry. Automatic checks have stopped for this domain, so it won't recover on its own."
-            : confirmed
+            ? onlyChallengeMissing
+              ? "Your DKIM records are live, but we can't see the confirmation record yet. Add the TXT record from step 1 at your DNS host, then retry. Automatic checks have stopped for this domain, so it won't recover on its own."
+              : "We can't see your DKIM records in public DNS yet. Open step 1 to compare them against what's at your DNS host, then retry. Automatic checks have stopped for this domain, so it won't recover on its own."
+            : onlyChallengeMissing
+              ? "Your DKIM records are live. We can't see the confirmation record yet. Add the TXT record from step 1 at your DNS host and we'll pick it up automatically."
+              : confirmed
               ? "Your DKIM records are live. We're finalizing verification with our email provider. This usually takes a few minutes, and we're checking continuously."
               : "Add the DNS records below at your domain host. We check automatically every few minutes. Most domains verify within an hour, though DNS can take up to 48 hours."
       }
@@ -1123,6 +1159,7 @@ function RecordRow({
           <StatusPill resolved={resolved} />
         </span>
       </div>
+      {record.note && <p className="-mt-2 mb-4 text-sm text-muted-foreground">{record.note}</p>}
       <div className="space-y-3">
         <CopyField label="Name" value={displayName} />
         <CopyField label="Value" value={record.value} />

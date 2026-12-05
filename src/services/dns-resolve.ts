@@ -30,7 +30,13 @@ type DohResponse = { Status: number; Answer?: DohAnswer[] };
 async function dohData(name: string, type: "CNAME" | "TXT" | "MX"): Promise<string[]> {
   try {
     const url = `${DOH_URL}?name=${encodeURIComponent(name)}&type=${type}`;
-    const res = await fetch(url, { headers: { accept: "application/dns-json" } });
+    // Bounded, or one black-holed lookup hangs the request (or the cron sweep)
+    // that asked. A timeout lands in the catch below like any other failure, so
+    // the record reads as not found: every caller fails closed on that.
+    const res = await fetch(url, {
+      headers: { accept: "application/dns-json" },
+      signal: AbortSignal.timeout(4000),
+    });
     if (!res.ok) return [];
     const body = (await res.json()) as DohResponse;
     if (body.Status !== 0 || !body.Answer?.length) return [];
@@ -46,6 +52,42 @@ export async function cnameResolves(name: string, expected: string): Promise<boo
   const want = normalizeTarget(expected);
   const answers = await dohData(name, "CNAME");
   return answers.some((a) => normalizeTarget(a) === want);
+}
+
+// A strict CNAME lookup for the one caller that must tell "not there" apart from
+// "could not find out" (the ownership check when a domain is added, see
+// services/domain-ownership.ts). Unlike cnameResolves it never folds a failed
+// lookup into false:
+//   "matches": the name has a CNAME pointing at `expected`
+//   "absent":  a clean answer with no such CNAME (NXDOMAIN, no data, or a CNAME
+//              pointing somewhere else)
+//   "error":   anything else (network failure, timeout, SERVFAIL, bad payload)
+export type CnameProbe = "matches" | "absent" | "error";
+const DNS_RCODE_NXDOMAIN = 3;
+
+export async function probeCname(
+  name: string,
+  expected: string,
+  timeoutMs = 4000,
+): Promise<CnameProbe> {
+  try {
+    const url = `${DOH_URL}?name=${encodeURIComponent(name)}&type=CNAME`;
+    const res = await fetch(url, {
+      headers: { accept: "application/dns-json" },
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    if (!res.ok) return "error";
+    const body = (await res.json()) as DohResponse;
+    if (typeof body?.Status !== "number") return "error";
+    if (body.Status === DNS_RCODE_NXDOMAIN) return "absent";
+    if (body.Status !== 0) return "error";
+    const want = normalizeTarget(expected);
+    return (body.Answer ?? []).some((a) => normalizeTarget(String(a.data)) === want)
+      ? "matches"
+      : "absent";
+  } catch {
+    return "error";
+  }
 }
 
 // The identifying token(s) a TXT answer must contain to count as a match. We
@@ -70,6 +112,21 @@ export async function txtResolves(name: string, expected: string): Promise<boole
   });
 }
 
+// Is there a TXT record at `name` whose whole value is exactly `expected`?
+// Quotes, chunking and surrounding whitespace are ignored; nothing else is. For
+// the ownership challenge (services/domain-ownership.ts), where a value that
+// merely contains the token, or the token with something appended, must not
+// count. Resilient like the rest: failure means false.
+export async function txtMatchesExactly(name: string, expected: string): Promise<boolean> {
+  const want = normalizeTxt(expected);
+  const answers = await dohData(name, "TXT");
+  return answers.some((a) => normalizeTxt(a) === want);
+}
+
+function isOwnershipChallenge(r: DnsRecord): boolean {
+  return r.type === "TXT" && r.name.startsWith("_day3-challenge.");
+}
+
 // Does an MX record at `name` point at `expectedTarget`? MX answers look like
 // "10 feedback-smtp.us-east-1.amazonses.com." — we compare the host only;
 // priority is advisory for a read (it matters for the Cloudflare write).
@@ -84,6 +141,9 @@ export async function mxResolves(name: string, expectedTarget: string): Promise<
 
 async function recordResolves(r: DnsRecord): Promise<boolean> {
   if (r.type === "CNAME") return cnameResolves(r.name, r.value);
+  // The "Found" the setup guide shows for the challenge record must be the same
+  // answer the server acts on, so it uses the exact match too.
+  if (isOwnershipChallenge(r)) return txtMatchesExactly(r.name, r.value);
   if (r.type === "TXT") return txtResolves(r.name, r.value);
   if (r.type === "MX") return mxResolves(r.name, r.value);
   return false;

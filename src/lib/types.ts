@@ -90,6 +90,14 @@ export type SendingDomain = {
   dnsAutoConfigured?: boolean;
   dnsWriteError?: string | null;
   adminOverrideVerified: boolean;
+  // Null on a failed domain means our email provider no longer has it on file
+  // (the cron sweep clears it), so re-checking cannot help: remove and re-add.
+  providerIdentityId?: string | null;
+  // Ownership challenge (services/domain-ownership.ts): a token with no
+  // verified stamp means the domain cannot verify until its challenge TXT, the
+  // first entry in dnsRecordsJson, is published.
+  ownershipToken?: string | null;
+  ownershipVerifiedAt?: string | null;
   // The Day3-owned shared sandbox domain (services/shared-domain.ts). Only the
   // admin domain list ever sees one: listDomains excludes it from the customer's
   // own domains, and the app surfaces it as a test-address card instead.
@@ -129,6 +137,9 @@ export type DnsRecord = {
   // domain's verified state; "deliverability" (Return-Path MX/SPF + DMARC) is
   // optional polish. Optional + defaulted to "verify" for legacy rows.
   group?: "verify" | "deliverability";
+  // One plain-language sentence shown with the record when it needs explaining
+  // (the ownership challenge TXT).
+  note?: string;
 };
 
 // Convenience view of a domain's verification state, derived in lib/domain.ts.

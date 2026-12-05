@@ -309,6 +309,13 @@
       "when": 1792435070604,
       "tag": "0043_payment_cards",
       "breakpoints": true
+    },
+    {
+      "idx": 44,
+      "version": "7",
+      "when": 1796421899197,
+      "tag": "0044_domain_ownership_challenge",
+      "breakpoints": true
     }
   ]
 }

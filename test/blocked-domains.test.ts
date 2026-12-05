@@ -37,7 +37,11 @@ vi.mock("../src/api/context", async (importOriginal) => {
     },
   };
 });
-vi.mock("../src/services/ses-identity", () => ({
+// No AWS_REGION in this file, so the routes never reach SES. This guards against
+// that changing: a create would fail loudly instead of calling AWS. The identity
+// lifecycle itself is covered in test/domain-identity-lifecycle.test.ts.
+vi.mock("../src/services/ses-identity", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../src/services/ses-identity")>()),
   createDomainIdentity: async () => {
     throw new Error("no SES in tests");
   },

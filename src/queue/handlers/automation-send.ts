@@ -491,6 +491,8 @@ export async function sendAutomationNode(
           and(
             eq(sendingDomains.id, automation.sendingDomainId),
             eq(sendingDomains.accountId, enrollment.accountId),
+            // Never the shared sandbox row: its identity is Day3's to fix.
+            eq(sendingDomains.shared, false),
           ),
         );
     }
