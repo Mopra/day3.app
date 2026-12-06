@@ -8,7 +8,7 @@
 > **Keep it current.** This document MUST be updated whenever a feature, flow,
 > price, limit, or integration changes. See [Maintaining this document](#maintaining-this-document).
 >
-> Last verified against the codebase: **2026-12-04**.
+> Last verified against the codebase: **2026-12-06**.
 
 ---
 
@@ -218,14 +218,48 @@ guards make that observable:
   usable slug* (`isUnknownPlanSlug`) — the account **keeps its recorded plan**
   rather than being downgraded to Free — and logs an error. A dashboard typo must
   never strip sending from a paying org.
-- **Session sync:** if an account recorded on a paid tier resolves to Free from
-  its session billing claims, that is logged as an error. `has()` is a predicate,
-  so a mis-spelled slug simply never matches and cannot be detected directly; this
-  catches the symptom. **Note:** the session sync still applies the downgrade —
-  it only reports it. Making the session refuse to downgrade a paid plan (leaving
-  that solely to the `subscriptionItem.ended` webhook, mirroring how it already
-  refuses to *re-activate* a past_due row) would close the hole rather than
-  observe it, and is worth doing.
+- **Session sync:** the once-per-session sync reads the org's subscription from
+  Clerk's server API and records that. The session billing claims are only the
+  fallback for when that call gives no answer, and on their own they can raise a
+  plan but **never downgrade an active paid plan to Free**: `has()` is a predicate
+  on the session token, so it also reads as Free when a tier's slug is mis-spelled
+  or the token predates a checkout that just completed. That case keeps the
+  recorded plan and logs an error.
+
+**A plan change shows immediately.** The webhook is the normal path, but it lands
+when Clerk delivers it, so the app does not wait for it. When a checkout
+completes, and whenever the billing page opens, the app reads the org's
+subscription from Clerk's server API (`reconcilePlanFromClerk`, behind
+`POST /api/account/billing/refresh`), records it and refreshes the page, so the
+new plan and what it unlocks (sending, limits, AI) apply at once. The read is for
+one org, time-bounded and fail-soft (a slow Clerk leaves the stored plan in
+place), takes no client input, and is not upgrade-only: a downgrade, an ended
+subscription and past-due land the same way.
+
+The reconcile writes only when Clerk's answer is clear, and otherwise changes
+nothing:
+
+- A plan that was **cancelled but is still inside its paid period** stays as it
+  is until the period ends, even when the free plan is already active beside it.
+- An item that **has not started yet** (a scheduled change) changes nothing.
+- A live item with a **plan slug the catalog does not know** changes nothing and
+  logs an error, also when a free item is live beside it.
+- An org on a **manual tier override** is skipped; the override wins.
+- An **empty item list or an item status the app does not know** changes
+  nothing. "Holds no plan" is only read from items that are all ended.
+- Any Clerk error or timeout changes nothing.
+
+**Subscription webhooks record Clerk's current state, not the event.** Clerk does
+not order its events, so a `subscriptionItem.*` event is treated as a signal: the
+handler runs the same reconcile for that org and writes what Clerk reports now.
+The event's own payload is used when Clerk gave no answer or the read failed, and
+when the event is an `active` for a higher plan than Clerk's API reports yet and
+its period is still running (the API can lag its own webhook). Either way a
+duplicate or out-of-order delivery converges on the same row, and an `ended`
+event for a plan the org no longer holds is ignored. The billing period only
+moves forward: an event for an older period never rewinds it, so usage is reset
+once per period. The one correction allowed is Clerk's current state replacing
+the fallback cron's nominal period with the exact one, without resetting usage.
 
 ---
 

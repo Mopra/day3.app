@@ -156,10 +156,12 @@ async function accountForOAuthUser(db: Db, userId: string, tokenOrgId: string | 
   if (!membership) throw new ApiError(403, "not_a_member", "You are no longer a member of this Day3 workspace.");
 
   if (!account) {
-    // First sight of this org. No session means no billing claim, so the row is
-    // created on Free; the next app load or billing webhook corrects the plan.
-    // Never call this for an EXISTING account: without `has` it would read a
-    // paying org as Free and downgrade it.
+    // First sight of this org. The sync reads the plan from Clerk's billing API.
+    // There is no session here, so if that read gives no answer there is no
+    // billing claim to fall back on and the row is created on Free; the next app
+    // load or billing webhook corrects it. Keep this to a MISSING account: for an
+    // existing one this call has nothing to add, and without `has` its fallback
+    // can only ever say Free.
     return syncCurrentOrganization(db, clerk, { userId, orgId, orgRole: membership.role });
   }
   const user = await clerk.users.getUser(userId);

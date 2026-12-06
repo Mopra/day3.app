@@ -83,6 +83,11 @@ const DEFAULTS: Record<string, RateLimitRule> = {
   // the general public_api one. ~2 rps sustained; raise per-customer via
   // RATE_LIMIT_TRANSACTIONAL_SEND when someone legitimately bursts receipts.
   transactional_send: { limit: 120, windowMs: 60_000 },
+  // On-demand plan reconcile (POST /api/account/billing/refresh), keyed by
+  // account. Each hit is two Clerk API reads. A checkout settling uses at most
+  // eight in a row, so this leaves room for that and stops a loop from turning
+  // the endpoint into a Clerk API hammer. Over the limit it serves the stored row.
+  plan_refresh: { limit: 30, windowMs: 60_000 },
 };
 
 function parseRule(name: string): RateLimitRule {

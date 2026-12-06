@@ -253,11 +253,12 @@ export function AppShell({
     }
     void meCache.promise.then((me) => setIsAdmin(!!me.isAdmin));
 
-    // Once per session, off the critical path: refresh entitlements from the
-    // session billing claims and pick up a tester publicMetadata override /
-    // lazily seed the account where the Clerk webhook isn't delivered. This is
-    // the ONLY place the (Clerk-API-heavy) sync still runs — everything else reads
-    // the webhook-maintained row.
+    // Once per session, off the critical path: refresh entitlements from Clerk's
+    // billing API (the session billing claims are only its fallback), pick up a
+    // tester publicMetadata override, and lazily seed the account where the Clerk
+    // webhook isn't delivered. This is the only place the full (Clerk-API-heavy)
+    // sync still runs. Everything else reads the stored row, which the webhook
+    // and the billing page's own reconcile keep current.
     if (!sessionSynced.has(orgId)) {
       sessionSynced.add(orgId);
       void api.post("/api/account/sync").catch(() => {});

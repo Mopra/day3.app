@@ -1,5 +1,6 @@
 import type { NextRequest } from "next/server";
 import { eq } from "drizzle-orm";
+import { clerkClient } from "@clerk/nextjs/server";
 import { verifyWebhook } from "@clerk/nextjs/webhooks";
 import { getDb } from "@/db/client";
 import { accounts } from "@/db/schema";
@@ -7,7 +8,7 @@ import { nowIso } from "@/lib/ids";
 import { logger } from "@/lib/logger";
 import { getQueue } from "@/queue/producer";
 import {
-  applySubscriptionEvent,
+  applySubscriptionWebhook,
   getAccountByClerkOrgId,
   handleUserDeleted,
   reconcileMembershipByOrg,
@@ -111,8 +112,15 @@ export async function POST(req: NextRequest) {
     // keeps the plan visible but blocks sending (payment owed); "ended" revokes
     // the plan. Each maps deterministically to subscriptionStatus + sendingEnabled
     // inside applySubscriptionEvent. Accounts are created lazily on first
-    // dashboard load, so a missing account here is fine. Handling is idempotent,
-    // so a duplicate or out-of-order redelivery converges on the same row.
+    // dashboard load, so a missing account here is fine.
+    //
+    // Events are not ordered, so the event is a signal and Clerk's current state
+    // is what gets recorded: applySubscriptionWebhook reads the org's subscription
+    // from Clerk (two reads, bounded by a 2.5s deadline) and falls back to this
+    // payload when that gave no answer, threw, or is behind a paid "active"
+    // event. A duplicate or out-of-order redelivery therefore converges on the
+    // same row. The client is passed unbuilt so a failure to build it is caught
+    // there too, and the payload still lands.
     case "subscriptionItem.active":
     case "subscriptionItem.pastDue":
     case "subscriptionItem.ended": {
@@ -125,7 +133,7 @@ export async function POST(req: NextRequest) {
             ? "past_due"
             : "ended";
       if (orgId) {
-        await applySubscriptionEvent(db, {
+        await applySubscriptionWebhook(db, clerkClient, {
           clerkOrgId: orgId,
           planSlug,
           lifecycle,
