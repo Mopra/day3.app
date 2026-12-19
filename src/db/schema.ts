@@ -78,7 +78,7 @@ export const accounts = pgTable(
     updatedAt: tstz("updated_at").notNull(),
   },
   (t) => [index("idx_accounts_clerk_org_id").on(t.clerkOrgId)],
-);
+).enableRLS();
 
 export const accountUsers = pgTable(
   "account_users",
@@ -92,7 +92,7 @@ export const accountUsers = pgTable(
     updatedAt: tstz("updated_at").notNull(),
   },
   (t) => [uniqueIndex("uq_account_users_account_user").on(t.accountId, t.clerkUserId)],
-);
+).enableRLS();
 
 export const sendingDomains = pgTable(
   "sending_domains",
@@ -168,7 +168,7 @@ export const sendingDomains = pgTable(
     index("idx_sending_domains_account_id").on(t.accountId),
     index("idx_sending_domains_account_status").on(t.accountId, t.verificationStatus),
   ],
-);
+).enableRLS();
 
 // Domains banned from Day3 platform-wide, for abuse.
 //
@@ -192,7 +192,7 @@ export const blockedDomains = pgTable("blocked_domains", {
   sourceAccountId: text("source_account_id"),
   createdBy: text("created_by").notNull(),
   createdAt: tstz("created_at").notNull(),
-});
+}).enableRLS();
 
 // The cards each org has paid with, as Clerk's paymentAttempt webhook reports
 // them (brand + last 4; Clerk exposes no expiry or Stripe fingerprint). Used by
@@ -213,7 +213,7 @@ export const paymentCards = pgTable(
     primaryKey({ columns: [t.clerkOrgId, t.brand, t.last4] }),
     index("idx_payment_cards_card").on(t.brand, t.last4),
   ],
-);
+).enableRLS();
 
 // A saved "From" identity — a from-name + from-address pair bound to a sending
 // domain. Replaces free-text From entry in the campaign composer: users pick a
@@ -243,7 +243,7 @@ export const senders = pgTable(
     index("idx_senders_account_id").on(t.accountId),
     index("idx_senders_domain_id").on(t.sendingDomainId),
   ],
-);
+).enableRLS();
 
 // A customer's connected DNS provider (currently Cloudflare only), authorized via
 // OAuth. Tokens are AES-256-GCM encrypted at rest (see lib/crypto.ts) — they are
@@ -271,7 +271,7 @@ export const dnsIntegrations = pgTable(
     uniqueIndex("uq_dns_integrations_account_provider").on(t.accountId, t.provider),
     index("idx_dns_integrations_account_id").on(t.accountId),
   ],
-);
+).enableRLS();
 
 export const audiences = pgTable(
   "audiences",
@@ -289,7 +289,7 @@ export const audiences = pgTable(
     updatedAt: tstz("updated_at").notNull(),
   },
   (t) => [index("idx_audiences_account_id").on(t.accountId)],
-);
+).enableRLS();
 
 export const SUBSCRIBER_STATUSES = [
   // Confirmed and mailable — the only status generate-recipients includes.
@@ -353,7 +353,7 @@ export const subscribers = pgTable(
     index("idx_subscribers_audience_status").on(t.audienceId, t.status),
     index("idx_subscribers_email").on(t.email),
   ],
-);
+).enableRLS();
 
 // The per-audience custom-field registry — the single source of truth for which
 // custom fields exist on an audience's subscribers. Field VALUES stay in
@@ -388,7 +388,7 @@ export const audienceFields = pgTable(
     uniqueIndex("uq_audience_fields_audience_key").on(t.audienceId, t.key),
     index("idx_audience_fields_account_audience").on(t.accountId, t.audienceId),
   ],
-);
+).enableRLS();
 
 // A saved, named filter over an audience's subscribers (Resend/Mailchimp-style
 // dynamic segment). The filter (see lib/segment-filter.ts) is evaluated at query
@@ -408,7 +408,7 @@ export const segments = pgTable(
     updatedAt: tstz("updated_at").notNull(),
   },
   (t) => [index("idx_segments_account_audience").on(t.accountId, t.audienceId)],
-);
+).enableRLS();
 
 // A subscription category contacts can opt in/out of independently of the full
 // unsubscribe ("Product updates", "Promotions", …). Campaigns can be sent under
@@ -428,7 +428,7 @@ export const topics = pgTable(
     updatedAt: tstz("updated_at").notNull(),
   },
   (t) => [index("idx_topics_account_audience").on(t.accountId, t.audienceId)],
-);
+).enableRLS();
 
 // A subscriber's explicit deviation from a topic's default: only rows that
 // differ from (or confirm) the default exist — absence of a row means the
@@ -448,7 +448,7 @@ export const topicSubscriptions = pgTable(
     uniqueIndex("uq_topic_subscriptions_topic_subscriber").on(t.topicId, t.subscriberId),
     index("idx_topic_subscriptions_subscriber").on(t.subscriberId),
   ],
-);
+).enableRLS();
 
 export const FORM_STATUSES = ["active", "disabled"] as const;
 export type FormStatus = (typeof FORM_STATUSES)[number];
@@ -508,7 +508,7 @@ export const forms = pgTable(
     uniqueIndex("uq_forms_account_slug").on(t.accountId, t.slug),
     index("idx_forms_account_id").on(t.accountId),
   ],
-);
+).enableRLS();
 
 export const IMPORT_STATUSES = ["pending", "processing", "completed", "failed"] as const;
 export type ImportStatus = (typeof IMPORT_STATUSES)[number];
@@ -562,7 +562,7 @@ export const imports = pgTable(
     updatedAt: tstz("updated_at").notNull(),
   },
   (t) => [index("idx_imports_account_status").on(t.accountId, t.status)],
-);
+).enableRLS();
 
 export const CAMPAIGN_STATUSES = [
   "draft",
@@ -687,7 +687,7 @@ export const campaigns = pgTable(
     index("idx_campaigns_account_status").on(t.accountId, t.status),
     index("idx_campaigns_account_created").on(t.accountId, t.createdAt),
   ],
-);
+).enableRLS();
 
 export const RECIPIENT_STATUSES = [
   "pending",
@@ -798,7 +798,7 @@ export const campaignRecipients = pgTable(
     // The automation send batch claims this automation's pending rows.
     index("idx_campaign_recipients_automation_status").on(t.automationId, t.status),
   ],
-);
+).enableRLS();
 
 export const EMAIL_EVENT_TYPES = [
   "sent",
@@ -869,7 +869,7 @@ export const emailEvents = pgTable(
       t.email,
     ),
   ],
-);
+).enableRLS();
 
 // Transactional emails sent through the public API (POST /v1/emails). One row
 // per API send — Postgres is the source of truth (the queue message carries the
@@ -955,7 +955,7 @@ export const transactionalEmails = pgTable(
     // Review trust (services/review-trust.ts) counts an account's delivered mail.
     index("idx_transactional_emails_account_status").on(t.accountId, t.status),
   ],
-);
+).enableRLS();
 
 export const SUPPRESSION_REASONS = [
   "unsubscribe",
@@ -981,7 +981,7 @@ export const suppressionEntries = pgTable(
     uniqueIndex("uq_suppression_account_email_reason").on(t.accountId, t.email, t.reason),
     index("idx_suppression_entries_account_email").on(t.accountId, t.email),
   ],
-);
+).enableRLS();
 
 // The pre-send safety verdict for ONE piece of transactional content, cached by
 // a fingerprint of that content (services/content-review.ts).
@@ -1059,7 +1059,7 @@ export const contentReviews = pgTable(
     // The admin queue's "what is being refused right now" read.
     index("idx_content_reviews_level_created").on(t.riskLevel, t.createdAt),
   ],
-);
+).enableRLS();
 
 export const riskReviews = pgTable("risk_reviews", {
   id: text("id").primaryKey(),
@@ -1078,7 +1078,7 @@ export const riskReviews = pgTable("risk_reviews", {
   rawResponseJson: text("raw_response_json"),
 
   createdAt: tstz("created_at").notNull(),
-});
+}).enableRLS();
 
 // In-app notifications for account-level events the user needs to know about even
 // when the tab is closed (a scheduled send that failed to release, a completed
@@ -1146,7 +1146,7 @@ export const notifications = pgTable(
     createdAt: tstz("created_at").notNull(),
   },
   (t) => [index("idx_notifications_account_created").on(t.accountId, t.createdAt)],
-);
+).enableRLS();
 
 // Public-API bearer keys (Authorization: Bearer day3_live_…). Only the SHA-256
 // hash of the full key is stored; `keyPrefix` keeps the first characters for
@@ -1180,7 +1180,7 @@ export const apiKeys = pgTable(
     uniqueIndex("uq_api_keys_key_hash").on(t.keyHash),
     index("idx_api_keys_account_id").on(t.accountId),
   ],
-);
+).enableRLS();
 
 // Idempotency-Key replay store for the public API's POST endpoints. One row per
 // (account, endpoint, key); the original response is replayed on retry within
@@ -1206,7 +1206,7 @@ export const idempotencyKeys = pgTable(
   (t) => [
     uniqueIndex("uq_idempotency_account_endpoint_key").on(t.accountId, t.endpoint, t.key),
   ],
-);
+).enableRLS();
 
 export const jobLogs = pgTable(
   "job_logs",
@@ -1231,7 +1231,7 @@ export const jobLogs = pgTable(
     // Admin overview: recent failed / dead-lettered work.
     index("idx_job_logs_status_created").on(t.status, t.createdAt),
   ],
-);
+).enableRLS();
 
 // --- Outbound webhooks ------------------------------------------------------
 //
@@ -1298,7 +1298,7 @@ export const webhookEndpoints = pgTable(
     updatedAt: tstz("updated_at").notNull(),
   },
   (t) => [index("idx_webhook_endpoints_account").on(t.accountId)],
-);
+).enableRLS();
 
 // One row per (endpoint, event). Status is the ledger that makes delivery
 // idempotent, exactly like campaign_recipients for sends: a retried job only
@@ -1352,7 +1352,7 @@ export const webhookDeliveries = pgTable(
     // even if a future call site is less careful.
     uniqueIndex("uq_webhook_deliveries_endpoint_event").on(t.endpointId, t.eventId),
   ],
-);
+).enableRLS();
 
 // --- Automations ------------------------------------------------------------
 //
@@ -1466,7 +1466,7 @@ export const automations = pgTable(
     // audience?" on every confirmed signup, so it gets its own index.
     index("idx_automations_audience_trigger").on(t.audienceId, t.triggerKind, t.status),
   ],
-);
+).enableRLS();
 
 export const AUTOMATION_VERSION_STATUSES = ["draft", "published", "superseded"] as const;
 export type AutomationVersionStatus = (typeof AUTOMATION_VERSION_STATUSES)[number];
@@ -1491,7 +1491,7 @@ export const automationVersions = pgTable(
     uniqueIndex("uq_automation_versions_automation_version").on(t.automationId, t.version),
     index("idx_automation_versions_account").on(t.accountId),
   ],
-);
+).enableRLS();
 
 export const AUTOMATION_NODE_KINDS = ["trigger", "send", "wait", "branch", "end"] as const;
 export type AutomationNodeKind = (typeof AUTOMATION_NODE_KINDS)[number];
@@ -1543,7 +1543,7 @@ export const automationNodes = pgTable(
     uniqueIndex("uq_automation_nodes_version_key").on(t.automationVersionId, t.key),
     index("idx_automation_nodes_account").on(t.accountId),
   ],
-);
+).enableRLS();
 
 // Edges reference node KEYS, not row ids, so publishing a version is a verbatim
 // copy of both tables with only the version id changed.
@@ -1569,7 +1569,7 @@ export const automationEdges = pgTable(
     ),
     index("idx_automation_edges_version").on(t.automationVersionId),
   ],
-);
+).enableRLS();
 
 // `active` covers both "running now" and "sleeping on a wait" — the two are the
 // same row to the dispatcher, which claims on next_run_at alone. `sending` is
@@ -1686,7 +1686,7 @@ export const automationEnrollments = pgTable(
       .on(t.automationId, t.subscriberId)
       .where(sql`reentry_mode = 'once_at_a_time' and status in ('active', 'sending')`),
   ],
-);
+).enableRLS();
 
 export type Account = typeof accounts.$inferSelect;
 export type AccountUser = typeof accountUsers.$inferSelect;

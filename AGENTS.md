@@ -99,6 +99,7 @@ props; never fetch on mount. List queries live in `src/api/lists.ts`, shared wit
 - **`npm run db:generate` only writes the migration; also run `npm run db:migrate`** (direct connection, port 5432), or the live DB 500s on the missing column while tests pass.
 - **`pending_review` is not a human review.** Submitting runs the automated risk review and then sends: treat "submit for review" as irreversible.
 - Postgres allows max **65535 bound parameters per statement**: chunk large multi-row inserts.
+- **Every public table has RLS enabled with no policies** (`.enableRLS()` on the `pgTable`), so Supabase's anon key reaches nothing; enforced by `test/rls.test.ts` ("is enabled on every table in schema public").
 
 Area detail lives in docs. Read the one you are touching:
 

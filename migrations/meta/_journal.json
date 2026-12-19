@@ -316,6 +316,13 @@
       "when": 1796421899197,
       "tag": "0044_domain_ownership_challenge",
       "breakpoints": true
+    },
+    {
+      "idx": 45,
+      "version": "7",
+      "when": 1797710722320,
+      "tag": "0045_enable_rls",
+      "breakpoints": true
     }
   ]
 }
