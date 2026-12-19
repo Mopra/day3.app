@@ -76,3 +76,43 @@ export async function writeCampaignContent(
     .returning();
   return updated ?? null;
 }
+
+// Run `fn` while holding a row lock on the campaign, inside one transaction.
+//
+// The status condition on a content write (above) stops an edit landing after
+// a campaign has entered the pipeline. It does not stop one landing between
+// the send gates and the transition: the row is still a draft (or scheduled)
+// at that moment, so the edit is accepted, and the transition then carries
+// content the gates never saw (a blanked subject, a domain swapped for an
+// unverified one or for the shared sandbox domain). Nothing downstream
+// re-checks those.
+//
+// So the three ways into the pipeline (submit, schedule, the cron release) read
+// the row here, run their gates on that exact row and transition it before the
+// lock is released. A concurrent content write waits on the lock, then
+// re-evaluates its status condition against the committed row and matches
+// nothing. Gates therefore always describe the content that goes out.
+//
+// Rules for `fn`:
+// - It receives the locked row, or null when the campaign is not this
+//   account's (or is gone). Decide on that row, never on an earlier read.
+// - Every query goes through the `tx` it is handed. The web pool has a single
+//   connection, and a query on the outer `db` would wait forever for the one
+//   this transaction is holding.
+// - Database work only, and quick: no queue, email or HTTP calls while the lock
+//   is held. Do those after this returns. Throwing rolls everything back.
+export async function withLockedCampaign<T>(
+  db: Db,
+  accountId: string,
+  campaignId: string,
+  fn: (tx: Db, campaign: Campaign | null) => Promise<T>,
+): Promise<T> {
+  return db.transaction(async (tx) => {
+    const [locked] = await tx
+      .select()
+      .from(campaigns)
+      .where(and(eq(campaigns.id, campaignId), eq(campaigns.accountId, accountId)))
+      .for("update");
+    return fn(tx as unknown as Db, locked ?? null);
+  });
+}

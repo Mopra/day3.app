@@ -21,7 +21,12 @@ import {
   seedSubscribers,
   testDb,
   TEST_EMAILS,
+  FakeQueue,
 } from "./helpers";
+import { applyMigrations } from "./apply-migrations";
+import { PGlite } from "@electric-sql/pglite";
+import { drizzle } from "drizzle-orm/pglite";
+import * as schema from "../src/db/schema";
 
 // The send worker reads the live campaigns row, so the status guard on edits is
 // what keeps reviewed content and sent content the same thing. These tests pin
@@ -64,6 +69,11 @@ vi.mock("../src/queue/producer", () => ({
 // then validates ownership, then writes: running a hook inside the validation
 // step is exactly the window a concurrent submit lands in.
 let betweenReadAndWrite: (() => Promise<void>) | null = null;
+// The seam for the gate race: runs right after the campaign send gates have
+// passed, which is the window a content edit used to slip through before the
+// transition into the pipeline. Shared by submit, schedule and the cron release,
+// since all three call campaignSendGateError last.
+let afterSendGates: (() => Promise<void>) | null = null;
 vi.mock("../src/api/campaigns", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../src/api/campaigns")>();
   return {
@@ -71,6 +81,11 @@ vi.mock("../src/api/campaigns", async (importOriginal) => {
     validateDraftOwnership: async (...args: Parameters<typeof actual.validateDraftOwnership>) => {
       const result = await actual.validateDraftOwnership(...args);
       if (betweenReadAndWrite) await betweenReadAndWrite();
+      return result;
+    },
+    campaignSendGateError: async (...args: Parameters<typeof actual.campaignSendGateError>) => {
+      const result = await actual.campaignSendGateError(...args);
+      if (afterSendGates) await afterSendGates();
       return result;
     },
   };
@@ -87,6 +102,7 @@ const { submitCampaign, scheduleCampaign, unscheduleCampaign } = await import(
 const { writeCampaignContent, SESSION_EDITABLE_STATUSES, API_EDITABLE_STATUSES } = await import(
   "../src/services/campaign-write"
 );
+const { releaseDueCampaigns } = await import("../src/queue/cron");
 
 const ORIGINAL_SUBJECT = "Reviewed subject";
 const ORIGINAL_BODY = "<p>Reviewed body.</p>";
@@ -202,6 +218,7 @@ beforeEach(async () => {
 
   enqueued = [];
   betweenReadAndWrite = null;
+  afterSendGates = null;
 });
 
 describe("session PATCH /api/campaigns/[id]", () => {
@@ -413,4 +430,217 @@ describe("scheduleCampaign", () => {
       expect(row.scheduledAt).toBeNull();
     },
   );
+});
+
+// The gates must describe the content that enters the pipeline. A content edit
+// is legal while the row is still a draft (or scheduled, over the API), so the
+// status condition on the write cannot stop one that lands after the gates have
+// passed and before the transition. These pin that it cannot get in that way,
+// on submit, on schedule and on the cron release.
+describe("send gates see the content that enters the pipeline", () => {
+  const inAnHour = () => new Date(Date.now() + 3_600_000);
+
+  // Edits that each break one gate, and what the gates would have said.
+  const GATE_BREAKING_EDITS = [
+    { name: "a blanked subject", patch: async () => ({ subject: "" }) },
+    {
+      name: "an unverified sending domain",
+      patch: async () => ({
+        sendingDomainId: (
+          await seedDomain(currentDb, currentAccount.id, {
+            domain: "unverified.test.co",
+            verificationStatus: "pending",
+          })
+        ).id,
+      }),
+    },
+  ] as const;
+
+  // Start a content write in the gate window, the way a concurrent request
+  // would. On Postgres the write blocks on the row lock until the submit
+  // commits; pglite (one connection) queues it behind the open transaction,
+  // which comes to the same thing. So it is given a moment to land and is NOT
+  // awaited to completion here: awaiting it inside the transaction would
+  // deadlock. Without the lock it lands well inside that moment, which is what
+  // makes these fail against a gate-then-transition implementation.
+  function editInGateWindow(
+    id: string,
+    allowed: readonly CampaignStatus[],
+    patch: Record<string, string>,
+  ) {
+    let edit: Promise<Campaign | null> | null = null;
+    afterSendGates = async () => {
+      afterSendGates = null;
+      edit = writeCampaignContent(currentDb, currentAccount.id, id, allowed, patch);
+      await Promise.race([edit, new Promise((resolve) => setTimeout(resolve, 100))]);
+    };
+    return async () => {
+      expect(edit).not.toBeNull();
+      return edit!;
+    };
+  }
+
+  // Whatever the interleaving, a campaign past the gates carries the content
+  // the gates evaluated.
+  async function expectGatedContent(id: string, status: CampaignStatus) {
+    const row = await reload(id);
+    expect(row.status).toBe(status);
+    expect(row.subject).toBe(ORIGINAL_SUBJECT);
+    expect(row.sendingDomainId).toBe(domainId);
+  }
+
+  it.each(GATE_BREAKING_EDITS)(
+    "submit: $name landing after the gates does not enter review",
+    async ({ patch }) => {
+      const campaign = await seed("draft");
+      const settled = editInGateWindow(campaign.id, SESSION_EDITABLE_STATUSES, await patch());
+
+      await submitCampaign(currentDb, currentAccount, campaign);
+
+      // The edit lost: it found the campaign already in review.
+      expect(await settled()).toBeNull();
+      await expectGatedContent(campaign.id, "pending_review");
+      expect(enqueued).toHaveLength(1);
+    },
+  );
+
+  it.each(GATE_BREAKING_EDITS)(
+    "submit: gates run on the live row, not the caller's stale read ($name)",
+    async ({ patch }) => {
+      const stale = await seed("draft");
+      // Committed before the submit starts, after the caller read the row.
+      await writeCampaignContent(
+        currentDb,
+        currentAccount.id,
+        stale.id,
+        SESSION_EDITABLE_STATUSES,
+        await patch(),
+      );
+
+      await expect(submitCampaign(currentDb, currentAccount, stale)).rejects.toMatchObject({
+        status: expect.toBeOneOf([400, 403]),
+      });
+      expect((await reload(stale.id)).status).toBe("draft");
+      expect(enqueued).toHaveLength(0);
+    },
+  );
+
+  it.each(GATE_BREAKING_EDITS)(
+    "schedule: $name landing after the gates is not parked",
+    async ({ patch }) => {
+      const campaign = await seed("draft");
+      const settled = editInGateWindow(campaign.id, SESSION_EDITABLE_STATUSES, await patch());
+
+      await scheduleCampaign(currentDb, currentAccount, campaign, inAnHour());
+
+      // Session door: a scheduled campaign is not editable, so the edit lost.
+      expect(await settled()).toBeNull();
+      await expectGatedContent(campaign.id, "scheduled");
+    },
+  );
+
+  it("schedule: gates run on the live row, not the caller's stale read", async () => {
+    const stale = await seed("draft");
+    await writeCampaignContent(currentDb, currentAccount.id, stale.id, SESSION_EDITABLE_STATUSES, {
+      subject: "",
+    });
+
+    await expect(
+      scheduleCampaign(currentDb, currentAccount, stale, inAnHour()),
+    ).rejects.toMatchObject({ status: 400 });
+    const row = await reload(stale.id);
+    expect(row.status).toBe("draft");
+    expect(row.scheduledAt).toBeNull();
+  });
+
+  it.each(GATE_BREAKING_EDITS)(
+    "cron release: a v1 edit ($name) landing after the gates does not enter review",
+    async ({ patch }) => {
+      const campaign = await seed("draft");
+      await currentDb
+        .update(campaigns)
+        .set({ status: "scheduled", scheduledAt: new Date(Date.now() - 60_000).toISOString() })
+        .where(eq(campaigns.id, campaign.id));
+      // The v1 door may edit a scheduled campaign, so this write is legal right
+      // up to the moment the release claims the row.
+      const settled = editInGateWindow(campaign.id, API_EDITABLE_STATUSES, await patch());
+
+      const queue = new FakeQueue();
+      const released = await releaseDueCampaigns(currentDb, queue, new Date());
+
+      expect(released).toBe(1);
+      expect(await settled()).toBeNull();
+      await expectGatedContent(campaign.id, "pending_review");
+      expect(queue.messages).toEqual([
+        { type: "review_campaign", campaignId: campaign.id, accountId: currentAccount.id },
+      ]);
+    },
+  );
+
+  it("cron release: returns a campaign whose v1 edit broke a gate to draft", async () => {
+    const campaign = await seed("draft");
+    await currentDb
+      .update(campaigns)
+      .set({ status: "scheduled", scheduledAt: new Date(Date.now() - 60_000).toISOString() })
+      .where(eq(campaigns.id, campaign.id));
+    await writeCampaignContent(currentDb, currentAccount.id, campaign.id, API_EDITABLE_STATUSES, {
+      subject: "",
+    });
+
+    const queue = new FakeQueue();
+    expect(await releaseDueCampaigns(currentDb, queue, new Date())).toBe(0);
+
+    const row = await reload(campaign.id);
+    expect(row.status).toBe("draft");
+    expect(row.pausedReason).toMatch(/subject/i);
+    expect(queue.messages).toHaveLength(0);
+  });
+
+  // pglite has one connection, so it cannot show two sessions contending for a
+  // row. What it can show is that the row lock is asked for, before the gates
+  // read anything and before the transition, inside one transaction.
+  it("takes the campaign row lock before the gates and the transition", async () => {
+    const statements: string[] = [];
+    const pg = new PGlite();
+    await applyMigrations(pg);
+    const db = drizzle(pg, {
+      schema,
+      logger: { logQuery: (query) => statements.push(query.toLowerCase()) },
+    }) as unknown as Db;
+
+    const account = await seedAccount(db);
+    const domain = await seedDomain(db, account.id);
+    const audience = await seedAudience(db, account.id);
+    await seedSubscribers(db, account.id, audience.id, TEST_EMAILS);
+    const base = { accountId: account.id, audienceId: audience.id, sendingDomainId: domain.id };
+    const queue = new FakeQueue();
+
+    const lockAt = () => statements.findIndex((q) => /from "campaigns".* for update/.test(q));
+    const firstAt = (pattern: RegExp) => statements.findIndex((q) => pattern.test(q));
+    const expectLockedFirst = () => {
+      const lock = lockAt();
+      expect(lock).toBeGreaterThanOrEqual(0);
+      // The gates read the sending domain; the transition updates the campaign.
+      expect(firstAt(/from "sending_domains"/)).toBeGreaterThan(lock);
+      expect(firstAt(/^update "campaigns"/)).toBeGreaterThan(lock);
+    };
+
+    const submitted = await seedCampaign(db, base);
+    statements.length = 0;
+    await submitCampaign(db, account, submitted);
+    expectLockedFirst();
+
+    const parked = await seedCampaign(db, base);
+    statements.length = 0;
+    await scheduleCampaign(db, account, parked, inAnHour());
+    expectLockedFirst();
+
+    await db
+      .update(campaigns)
+      .set({ scheduledAt: new Date(Date.now() - 60_000).toISOString() })
+      .where(eq(campaigns.id, parked.id));
+    statements.length = 0;
+    expect(await releaseDueCampaigns(db, queue, new Date())).toBe(1);
+    expectLockedFirst();
+  });
 });

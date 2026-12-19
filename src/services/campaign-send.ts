@@ -1,4 +1,4 @@
-import { and, eq, inArray } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import type { Db } from "../db/client";
 import { campaigns, sendingDomains, type Account, type Campaign, type CampaignStatus } from "../db/schema";
 import { HttpError } from "../api/http";
@@ -14,6 +14,7 @@ import {
   SANDBOX_MONTHLY_ALLOWANCE,
 } from "./sandbox";
 import { sharedDomainSendError } from "./shared-domain";
+import { withLockedCampaign } from "./campaign-write";
 import { footerAddress } from "./footer-address";
 import { canonicalizeEmail } from "../lib/csv";
 import { getAudienceFieldFallbacks } from "./audience-fields";
@@ -195,38 +196,42 @@ export async function submitCampaign(
   if (campaign.status !== "draft" && campaign.status !== "approved") {
     throw new HttpError(409, `Campaign cannot be submitted from status "${campaign.status}"`);
   }
-  const { sandbox } = await assertSendable(db, account, campaign);
+  const conflict = () =>
+    new HttpError(409, "Campaign cannot be submitted: its status changed. Reload and try again.");
 
-  // Stamp the send mode as the campaign leaves draft. From here on the pipeline
-  // reads the campaign's own flag rather than re-deriving it from the plan, so a
-  // mid-flight upgrade/downgrade can't change how this send is targeted or
-  // metered (and an upgrade takes effect on the *next* campaign, as expected).
+  // The gates and the transition run on one locked read of the row, not on the
+  // `campaign` the caller handed in. That object may be stale (the caller read
+  // it a few round trips ago), and even a fresh one leaves a window: a content
+  // edit that lands after the gates but before the transition is accepted
+  // while the row is still a draft, and would then enter review with a subject,
+  // audience or sending domain the gates never evaluated. Holding the lock
+  // makes that edit wait and then fail its own status condition
+  // (services/campaign-write.ts).
   //
-  // The transition is conditional on the status we read. `campaign` may be
-  // stale by now (the gates above take several round trips), and an
-  // unconditional write would let a second submit re-enter review and enqueue
-  // a second job, or pull a campaign that is already sending back to
-  // pending_review. Zero rows means someone else moved it first.
-  const moved = await db
-    .update(campaigns)
-    .set({
-      status: "pending_review",
-      sandbox,
-      scheduledAt: null,
-      pausedReason: null,
-      updatedAt: nowIso(),
-    })
-    .where(
-      and(
-        eq(campaigns.id, campaign.id),
-        eq(campaigns.accountId, account.id),
-        eq(campaigns.status, campaign.status),
-      ),
-    )
-    .returning({ id: campaigns.id });
-  if (moved.length === 0) {
-    throw new HttpError(409, "Campaign cannot be submitted: its status changed. Reload and try again.");
-  }
+  // The status must still be the one the caller saw: a second submit must not
+  // re-enter review and enqueue a second job, and a campaign that is already
+  // sending must not be pulled back to pending_review.
+  const prior = await withLockedCampaign(db, account.id, campaign.id, async (tx, locked) => {
+    if (!locked || locked.status !== campaign.status) throw conflict();
+    const { sandbox } = await assertSendable(tx, account, locked);
+
+    // Stamp the send mode as the campaign leaves draft. From here on the
+    // pipeline reads the campaign's own flag rather than re-deriving it from
+    // the plan, so a mid-flight upgrade/downgrade can't change how this send is
+    // targeted or metered (and an upgrade takes effect on the *next* campaign,
+    // as expected).
+    await tx
+      .update(campaigns)
+      .set({
+        status: "pending_review",
+        sandbox,
+        scheduledAt: null,
+        pausedReason: null,
+        updatedAt: nowIso(),
+      })
+      .where(and(eq(campaigns.id, locked.id), eq(campaigns.accountId, account.id)));
+    return { status: locked.status, sandbox: locked.sandbox };
+  });
 
   try {
     await getQueue().send({
@@ -243,8 +248,14 @@ export async function submitCampaign(
     // has moved the status on, nothing is reverted, and the submit succeeded.
     const reverted = await db
       .update(campaigns)
-      .set({ status: campaign.status, sandbox: campaign.sandbox, updatedAt: nowIso() })
-      .where(and(eq(campaigns.id, campaign.id), eq(campaigns.status, "pending_review")))
+      .set({ status: prior.status, sandbox: prior.sandbox, updatedAt: nowIso() })
+      .where(
+        and(
+          eq(campaigns.id, campaign.id),
+          eq(campaigns.accountId, campaign.accountId),
+          eq(campaigns.status, "pending_review"),
+        ),
+      )
       .returning({ id: campaigns.id });
     if (reverted.length === 0) return;
     console.error(`[submit] review enqueue failed for ${campaign.id}:`, err);
@@ -274,34 +285,32 @@ export async function scheduleCampaign(
     throw new HttpError(400, "Pick a time at least a minute from now");
   }
 
-  const { sandbox } = await assertSendable(db, account, campaign);
-
   // The send mode is stamped here for the UI's benefit (a scheduled campaign
   // shows its Sandbox badge while it waits), but it is authoritatively
   // re-derived when the cron releases it.
   //
-  // Conditional on the row still being schedulable: a stale read must not park
-  // a campaign that has meanwhile entered the review and send pipeline.
-  const parked = await db
-    .update(campaigns)
-    .set({
-      status: "scheduled",
-      sandbox,
-      scheduledAt: when.toISOString(),
-      pausedReason: null,
-      updatedAt: nowIso(),
-    })
-    .where(
-      and(
-        eq(campaigns.id, campaign.id),
-        eq(campaigns.accountId, account.id),
-        inArray(campaigns.status, [...SCHEDULABLE_STATUSES]),
-      ),
-    )
-    .returning({ id: campaigns.id });
-  if (parked.length === 0) {
-    throw new HttpError(409, "Campaign cannot be scheduled: its status changed. Reload and try again.");
-  }
+  // Same locked read as submitCampaign: the gates run on the row that gets
+  // parked, and a stale read cannot park a campaign that has meanwhile entered
+  // the review and send pipeline.
+  await withLockedCampaign(db, account.id, campaign.id, async (tx, locked) => {
+    if (!locked || !(SCHEDULABLE_STATUSES as readonly string[]).includes(locked.status)) {
+      throw new HttpError(
+        409,
+        "Campaign cannot be scheduled: its status changed. Reload and try again.",
+      );
+    }
+    const { sandbox } = await assertSendable(tx, account, locked);
+    await tx
+      .update(campaigns)
+      .set({
+        status: "scheduled",
+        sandbox,
+        scheduledAt: when.toISOString(),
+        pausedReason: null,
+        updatedAt: nowIso(),
+      })
+      .where(and(eq(campaigns.id, locked.id), eq(campaigns.accountId, account.id)));
+  });
 
   return when.toISOString();
 }

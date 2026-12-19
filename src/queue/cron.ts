@@ -21,6 +21,7 @@ import { identityRowFields, prepareOwnership } from "../services/domain-ownershi
 import { sharedSandboxDomain } from "../services/shared-domain";
 import { enforceAccountHealth } from "../services/health";
 import { notifyAccount, notifyCampaignSent } from "../services/notifications";
+import { withLockedCampaign } from "../services/campaign-write";
 import { checkSendEligibility } from "../services/plans";
 import { releaseReservation } from "../services/quota";
 import { rampRemaining } from "../services/send-ramp";
@@ -714,6 +715,13 @@ export async function rescueStuckPipelineCampaigns(
   return rescued;
 }
 
+// What the locked step of a release decided, for the work that must wait until
+// the transaction has committed (the notification, the enqueue).
+type ReleaseOutcome =
+  | { kind: "skipped" }
+  | { kind: "released" }
+  | { kind: "reverted"; gateError: string; account: Account | undefined; name: string };
+
 // Scheduled campaigns whose time has come. Each is handed to the normal send
 // pipeline exactly as the submit route would (status → pending_review, enqueue
 // review_campaign), after re-checking the send gates — a domain may have lapsed
@@ -739,59 +747,85 @@ export async function releaseDueCampaigns(
   let released = 0;
   for (const campaign of due) {
     try {
-      // Account eligibility is re-checked here, not just the campaign-level
-      // gates: this is the moment the send starts, and the plan/billing state
-      // may have moved since scheduling. It also resolves the send *mode* —
-      // an org that dropped to the free tier while its campaign sat scheduled
-      // releases as a sandbox send rather than failing at the first batch.
-      const account = await db.query.accounts.findFirst({
-        where: eq(accounts.id, campaign.accountId),
-      });
-      const eligibility = account ? checkSendEligibility(account) : null;
-      const sandbox = eligibility?.allowed ? eligibility.sandbox : false;
-      const gateError =
-        !account
-          ? "the account no longer exists"
-          : !eligibility?.allowed
-            ? eligibility?.reason ?? "sending is not available on this account"
-            : (campaignContentError(campaign) ??
-              (await campaignSendGateError(db, campaign.accountId, campaign, { sandbox })));
-      if (gateError) {
-        const reverted = await db
-          .update(campaigns)
-          .set({
-            status: "draft",
-            scheduledAt: null,
-            pausedReason: `Scheduled send didn't start: ${gateError}`,
-            updatedAt: nowIso(),
-          })
-          .where(and(eq(campaigns.id, campaign.id), eq(campaigns.status, "scheduled")))
-          .returning({ id: campaigns.id });
-        // Tell the user — a scheduled send that silently reverts to draft is the
-        // worst kind of surprise (they think it went out). Best-effort; the DB
-        // change above is the source of truth. Only notify if we actually claimed
-        // the transition (a concurrent sweep may have handled it).
-        if (reverted.length > 0) {
-          if (account) {
-            await notifyAccount(db, account, {
-              kind: "scheduled_send_failed",
-              title: `Your scheduled send didn't go out: "${campaign.name}"`,
-              body: `We couldn't start the scheduled send because: ${gateError} The campaign is back in your drafts — fix that and send again when you're ready.`,
-              ctaHref: `/campaigns/${campaign.id}`,
-              ctaLabel: "Open the campaign",
-            });
+      // The `due` row above is only a pointer. The gates and the transition
+      // run on one locked read of the campaign (withLockedCampaign), because
+      // the public API may edit a scheduled campaign: an edit landing between
+      // the gates and the claim would otherwise be released with a subject,
+      // audience or sending domain no gate evaluated. With the lock held that
+      // edit waits, then fails its own status condition. The lock also makes
+      // the claim atomic, so a concurrent sweep can't double-enqueue.
+      const outcome = await withLockedCampaign(
+        db,
+        campaign.accountId,
+        campaign.id,
+        async (tx, locked): Promise<ReleaseOutcome> => {
+          // Someone else got here first (another sweep, an unschedule), or the
+          // send was moved to a later time since the page was read.
+          if (
+            !locked ||
+            locked.status !== "scheduled" ||
+            !locked.scheduledAt ||
+            new Date(locked.scheduledAt).getTime() > now.getTime()
+          ) {
+            return { kind: "skipped" };
           }
+
+          // Account eligibility is re-checked here, not just the campaign-level
+          // gates: this is the moment the send starts, and the plan/billing
+          // state may have moved since scheduling. It also resolves the send
+          // *mode*: an org that dropped to the free tier while its campaign sat
+          // scheduled releases as a sandbox send rather than failing at the
+          // first batch.
+          const account = await tx.query.accounts.findFirst({
+            where: eq(accounts.id, locked.accountId),
+          });
+          const eligibility = account ? checkSendEligibility(account) : null;
+          const sandbox = eligibility?.allowed ? eligibility.sandbox : false;
+          const gateError =
+            !account
+              ? "the account no longer exists"
+              : !eligibility?.allowed
+                ? eligibility?.reason ?? "sending is not available on this account"
+                : (campaignContentError(locked) ??
+                  (await campaignSendGateError(tx, locked.accountId, locked, { sandbox })));
+          if (gateError) {
+            await tx
+              .update(campaigns)
+              .set({
+                status: "draft",
+                scheduledAt: null,
+                pausedReason: `Scheduled send didn't start: ${gateError}`,
+                updatedAt: nowIso(),
+              })
+              .where(eq(campaigns.id, locked.id));
+            return { kind: "reverted", gateError, account, name: locked.name };
+          }
+
+          await tx
+            .update(campaigns)
+            .set({ status: "pending_review", sandbox, scheduledAt: null, pausedReason: null, pausedCode: null, updatedAt: nowIso() })
+            .where(eq(campaigns.id, locked.id));
+          return { kind: "released" };
+        },
+      );
+
+      if (outcome.kind === "skipped") continue;
+      if (outcome.kind === "reverted") {
+        // Tell the user: a scheduled send that silently reverts to draft is the
+        // worst kind of surprise (they think it went out). Best-effort; the DB
+        // change above is the source of truth. Sent after the transaction has
+        // committed, and only by the sweep that made the transition.
+        if (outcome.account) {
+          await notifyAccount(db, outcome.account, {
+            kind: "scheduled_send_failed",
+            title: `Your scheduled send didn't go out: "${outcome.name}"`,
+            body: `We couldn't start the scheduled send because: ${outcome.gateError} The campaign is back in your drafts. Fix that and send again when you're ready.`,
+            ctaHref: `/campaigns/${campaign.id}`,
+            ctaLabel: "Open the campaign",
+          });
         }
         continue;
       }
-
-      // Claim the transition atomically so a concurrent sweep can't double-enqueue.
-      const claimed = await db
-        .update(campaigns)
-        .set({ status: "pending_review", sandbox, scheduledAt: null, pausedReason: null, pausedCode: null, updatedAt: nowIso() })
-        .where(and(eq(campaigns.id, campaign.id), eq(campaigns.status, "scheduled")))
-        .returning({ id: campaigns.id });
-      if (claimed.length === 0) continue;
 
       await jobsQueue.send({
         type: "review_campaign",
@@ -801,7 +835,8 @@ export async function releaseDueCampaigns(
       released += 1;
     } catch (err) {
       // One broken campaign/account row must not block the other due releases;
-      // this one is retried next sweep (still status "scheduled").
+      // a failure before the claim leaves it "scheduled" for the next sweep, and
+      // one after it leaves it in pending_review for rescueStuckPipelineCampaigns.
       console.error(`[cron] release failed for campaign ${campaign.id}:`, err);
     }
   }
