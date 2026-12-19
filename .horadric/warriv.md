@@ -7,6 +7,7 @@
 
 ## Lately
 
+- 2026-12-19 RLS quest stopped waiting on 4 workers; told session to continue to prod apply and verify.
 - 2026-11-28 Fifth wake for the slim quest: AGENTS.md now 119 lines, docs on disk; told session to lint, commit, mark done.
 - 2026-11-28 Fourth wake for the slim quest: session claimed imports.md unwritten, but all docs are on disk. Told it to stop waiting and finish.
 - 2026-11-28 Third wake for the slim quest: docs/imports.md landed, session progressing; sent nothing, only a note.
@@ -31,6 +32,7 @@
 
 ## Open
 
+- Check "Enable RLS on all public tables" landed (migration applied to prod, rls_disabled_in_public gone, quest done).
 - Check "Slim AGENTS.md to under 120 lines" landed (AGENTS.md under 120 lines, committed, quest done).
 
 - The human told session 097a4d3e that acc_bp33x88rd8h5h9jvkztv (paused, cold whisky list) split sends into many small campaigns to slip under per-campaign health checks, as spt did on 2026-10-19. If no quest or fix covers it by next round, file one (campaign health judged across a new account's campaigns, not each alone).
