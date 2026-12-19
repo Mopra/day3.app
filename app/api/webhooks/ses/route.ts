@@ -12,6 +12,7 @@ import {
 } from "@/db/schema";
 import { newId, nowIso } from "@/lib/ids";
 import { addSuppression } from "@/services/suppression";
+import { ambiguousComplaintEventId, attributeComplaint } from "@/services/ses-complaint";
 import { enforceAccountHealth, enforceCampaignHealth } from "@/services/health";
 import { emitWebhookEvent } from "@/services/webhook-events";
 import { logger } from "@/lib/logger";
@@ -236,8 +237,11 @@ export async function POST(req: NextRequest) {
 // failures, recompute account health.
 //
 // One transactional message can carry up to 50 To addresses, and SES emits ONE
-// notification PER affected recipient, all sharing the same mail.messageId. So
-// everything here is per-address, not per-message:
+// notification PER affected recipient for deliveries and bounces, all sharing
+// the same mail.messageId. (Complaints are the exception: one notification can
+// name every recipient of the message without saying who complained. That case
+// is one complaint, not one per address; see the complaint branch below.) So
+// everything else here is per-address, not per-message:
 //   - events are recorded one row per reported address (the dedupe key includes
 //     the address, so a redelivery is still a no-op but recipient #2's bounce
 //     isn't mistaken for a duplicate of #1's);
@@ -368,23 +372,53 @@ async function handleTransactionalEvent(
   }
 
   if (eventType === "complaint") {
-    const addresses = reportedAddresses(rec(event.complaint).complainedRecipients, email);
-    const fresh = await record("complaint", addresses);
-    await emitPerAddress(fresh, (address, eventId) => ({
-      type: "email.complained",
-      accountId: email.accountId,
-      eventId,
-      source: txSource(address),
-      subject: email.subject,
-      providerMessageId: messageId,
-    }));
-    for (const address of addresses) {
+    const complaint = rec(event.complaint);
+    const attribution = attributeComplaint(
+      reportedAddresses(complaint.complainedRecipients, email),
+    );
+    if (attribution.kind === "single") {
+      // We know who complained: record it against that address and suppress it.
+      const fresh = await record("complaint", [attribution.address]);
+      await emitPerAddress(fresh, (address, eventId) => ({
+        type: "email.complained",
+        accountId: email.accountId,
+        eventId,
+        source: txSource(address),
+        subject: email.subject,
+        providerMessageId: messageId,
+      }));
       await addSuppression(db, {
         accountId: email.accountId,
-        email: address,
+        email: attribution.address,
         reason: "complaint",
         source: "ses-sns-webhook",
       });
+    } else {
+      // SES named several recipients of one message under one feedback report:
+      // it cannot tell which of them complained (see services/ses-complaint.ts).
+      // That is ONE complaint, so it is ONE event row with no address, and
+      // nobody is suppressed. The deterministic id is what makes a redelivery a
+      // no-op, since the dedupe index cannot match on a NULL email. No outbound
+      // email.complained webhook either: its payload names the address that
+      // complained, and there is none to name.
+      await db
+        .insert(emailEvents)
+        .values({
+          id: ambiguousComplaintEventId(
+            messageId,
+            str(complaint.feedbackId),
+            attribution.addresses,
+          ),
+          accountId: email.accountId,
+          transactionalEmailId: email.id,
+          eventType: "complaint",
+          email: null,
+          provider: "ses",
+          providerMessageId: messageId,
+          payloadJson: rawMessage,
+          createdAt: now,
+        })
+        .onConflictDoNothing();
     }
     const flipped = await db
       .update(transactionalEmails)

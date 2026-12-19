@@ -310,6 +310,19 @@ The steps:
   bounce rate on its own. That query filters `bounceType` textually because the
   webhook records soft bounces too and `payload_json` is text a `::jsonb` cast
   would throw on.
+- A transactional complaint that names more than one recipient is **one
+  complaint, attributed to nobody**. SES cannot tell which recipient of a
+  multi-recipient message pressed "report spam", so its notification lists the
+  whole destination list under one `feedbackId`. Counting that per address
+  turned one complaint on a 46-recipient message into 46 (2.39% of 1,924 sends)
+  and paused an honest account. The webhook now records a single `email_events`
+  row with a NULL `email` and suppresses nobody; the row id is derived from the
+  `feedbackId` (`src/services/ses-complaint.ts`), which is what keeps an SNS
+  redelivery a no-op, since the dedupe index cannot match a NULL email.
+  `TX_BAD_ADDRESS_COUNT_SQL` counts such a row once. No outbound
+  `email.complained` webhook fires for it, because that payload names an
+  address. A complaint naming exactly one address is unchanged: recorded
+  against it, suppressed, webhook emitted.
 - `scripts/review-reputation-pauses.ts` re-adjudicates existing pauses. It
   judges over the account's whole history, not the trailing window, because a
   paused account's window is empty by construction.

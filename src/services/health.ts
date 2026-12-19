@@ -156,7 +156,14 @@ const RECIPIENT_SOURCE_SQL = sql<HealthSource>`case when ${campaignRecipients.ca
 // index guarantees, so this counts ADDRESSES that went wrong rather than
 // messages. Exported because the Metrics page's transactional card has to count
 // its bounces the same way this does, or the two cards on one screen disagree.
-export const TX_BAD_ADDRESS_COUNT_SQL = sql<number>`count(distinct (${emailEvents.transactionalEmailId} || ':' || coalesce(${emailEvents.email}, '')))`;
+//
+// The one row without an address is an ambiguous complaint: SES named several
+// recipients of one message under one feedback report and cannot say which of
+// them complained, so the webhook records it as a single row with a NULL email
+// (services/ses-complaint.ts). Falling back to the row id counts each of those
+// as exactly one complaint, instead of collapsing every such report on a
+// message into one or, as before, charging every listed address.
+export const TX_BAD_ADDRESS_COUNT_SQL = sql<number>`count(distinct (${emailEvents.transactionalEmailId} || ':' || coalesce(${emailEvents.email}, ${emailEvents.id})))`;
 
 // Bounce events are recorded for soft bounces too (the SES webhook records
 // first and gates only the status flip on Permanent/Undetermined), so the
