@@ -8,7 +8,7 @@ export const metadata: Metadata = {
 
 export default function TermsPage() {
   return (
-    <LegalShell title="Terms of Service" lastUpdated="24 June 2026">
+    <LegalShell title="Terms of Service" lastUpdated="19 December 2026">
       <p>
         These Terms govern your access to and use of Day3 (the &quot;Service&quot;), operated
         by <em>Pradsgaard Labs, Bogfinkevej 2, 7400 Herning, Denmark</em>. By creating an account or using the
@@ -40,16 +40,37 @@ export default function TermsPage() {
         </li>
         <li>
           Comply with all applicable laws, including the <strong>CAN-SPAM Act</strong>, GDPR,
-          and CASL, including a valid physical postal address and a working unsubscribe
-          mechanism in every campaign (Day3 appends these automatically).
+          and CASL.
+        </li>
+        <li>
+          Include a valid physical postal address and a working unsubscribe in all marketing
+          or promotional email, whichever way you send it: campaign, automation, or API. Day3
+          adds these to campaigns and automations automatically. For marketing email sent
+          through the API, you add them yourself (the <code>list_unsubscribe</code> field
+          gives you one-click unsubscribe). Genuine transactional email, such as receipts and
+          password resets, does not need an unsubscribe.
         </li>
         <li>Honour unsubscribe requests promptly and not attempt to bypass suppression.</li>
         <li>Not send unlawful, deceptive, harmful, or infringing content.</li>
+        <li>
+          Not promote gambling, cryptocurrency or investment offers, or adult content,
+          including through affiliate links.
+        </li>
+        <li>
+          Show recipients what the email really is: no hidden text, no disguised links or
+          redirects, and nothing built to get past our content review or mailbox filters.
+        </li>
       </ul>
+      <p>
+        Our{" "}
+        <a href="https://day3.app/legal/acceptable-use">Acceptable Use Policy</a> is part of
+        these Terms and sets out these rules in more detail.
+      </p>
       <p>
         To protect deliverability for all customers, we monitor bounce and complaint rates
         and <strong>may automatically pause or suspend sending</strong> that exceeds safe
-        thresholds, and may remove content or terminate accounts that violate this section.
+        thresholds, and may remove content or terminate accounts that violate this section
+        or the Acceptable Use Policy.
       </p>
 
       <h2>4. Your data &amp; data protection</h2>
