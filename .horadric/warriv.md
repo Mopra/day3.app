@@ -7,6 +7,7 @@
 
 ## Lately
 
+- 2026-12-19 Third wake for RLS quest: migration committed (ccf5a34); told session to apply to prod, verify, push, mark done.
 - 2026-12-19 Second wake for the RLS quest (idle on migration worker); told it again to wait, apply to prod, verify via SQL, push, mark done.
 - 2026-12-19 RLS quest stopped waiting on 4 workers; told session to continue to prod apply and verify.
 - 2026-11-28 Fifth wake for the slim quest: AGENTS.md now 119 lines, docs on disk; told session to lint, commit, mark done.
