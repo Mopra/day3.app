@@ -3,10 +3,7 @@ import { apiRoute, readJson } from "@/api/v1/route";
 import { ApiError, apiJson } from "@/api/v1/errors";
 import { findCampaignOr404, serializeCampaign } from "@/api/v1/campaigns";
 import { requireScope } from "@/api/v1/scopes";
-import { scheduleCampaign } from "@/services/campaign-send";
-import { campaigns } from "@/db/schema";
-import { nowIso } from "@/lib/ids";
-import { eq } from "drizzle-orm";
+import { scheduleCampaign, unscheduleCampaign } from "@/services/campaign-send";
 
 type Params = { params: Promise<{ campaignId: string }> };
 
@@ -44,10 +41,9 @@ export const DELETE = apiRoute<Params>(async (_req, ctx, { params }: Params) => 
       `Only a scheduled campaign can be unscheduled (this one is "${campaign.status}").`,
     );
   }
-  await ctx.db
-    .update(campaigns)
-    .set({ status: "draft", scheduledAt: null, updatedAt: nowIso() })
-    .where(eq(campaigns.id, campaign.id));
+  // The check above only words the error with the status we read. The gate is
+  // in the service: its write is conditional on the row still being scheduled.
+  await unscheduleCampaign(ctx.db, ctx.account, campaign);
   const updated = await findCampaignOr404(ctx.db, ctx.account.id, campaignId);
   return apiJson(serializeCampaign(updated));
 });

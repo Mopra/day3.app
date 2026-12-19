@@ -11,6 +11,9 @@ import {
 import { readCampaignDetail } from "@/api/campaign-detail";
 import { campaignRecipients, campaigns, riskReviews } from "@/db/schema";
 import { nowIso } from "@/lib/ids";
+import { SESSION_EDITABLE_STATUSES, writeCampaignContent } from "@/services/campaign-write";
+
+const NOT_EDITABLE = "Only draft campaigns can be edited";
 
 export const GET = route<{ params: Promise<{ id: string }> }>(async (_req, { params }) => {
   const { id } = await params;
@@ -25,8 +28,10 @@ export const PATCH = route<{ params: Promise<{ id: string }> }>(async (req, { pa
   const { db, account } = await requireAccount();
   const campaign = await findCampaign(db, account.id, id);
   if (!campaign) throw new HttpError(404, "Not found");
-  if (campaign.status !== "draft") {
-    throw new HttpError(409, "Only draft campaigns can be edited");
+  // A fast, friendly refusal. The real gate is the status condition inside
+  // writeCampaignContent: this read can be stale by the time the write lands.
+  if (!(SESSION_EDITABLE_STATUSES as readonly string[]).includes(campaign.status)) {
+    throw new HttpError(409, NOT_EDITABLE);
   }
 
   // Autosave sends a full snapshot of the draft on each change; partial content
@@ -39,9 +44,15 @@ export const PATCH = route<{ params: Promise<{ id: string }> }>(async (req, { pa
   // stored body always matches the builder and is email-safe by construction.
   const body = campaignBodyFields(data);
 
-  await db
-    .update(campaigns)
-    .set({
+  // Zero rows means the campaign left draft between the read above and this
+  // write (a concurrent submit or schedule). The content it was reviewed with
+  // stays as it is.
+  const updated = await writeCampaignContent(
+    db,
+    account.id,
+    campaign.id,
+    SESSION_EDITABLE_STATUSES,
+    {
       name: data.name ?? "",
       subject: data.subject ?? "",
       previewText: data.previewText ?? null,
@@ -58,9 +69,9 @@ export const PATCH = route<{ params: Promise<{ id: string }> }>(async (req, { pa
       themeJson: campaignThemeJson(data),
       textBody: data.textBody ?? null,
       footerText: data.footerText || null,
-      updatedAt: nowIso(),
-    })
-    .where(eq(campaigns.id, campaign.id));
+    },
+  );
+  if (!updated) throw new HttpError(409, NOT_EDITABLE);
   return json({ ok: true });
 });
 

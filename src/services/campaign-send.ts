@@ -1,6 +1,6 @@
-import { and, eq } from "drizzle-orm";
+import { and, eq, inArray } from "drizzle-orm";
 import type { Db } from "../db/client";
-import { campaigns, sendingDomains, type Account, type Campaign } from "../db/schema";
+import { campaigns, sendingDomains, type Account, type Campaign, type CampaignStatus } from "../db/schema";
 import { HttpError } from "../api/http";
 import { campaignContentError, campaignSendGateError } from "../api/campaigns";
 import { nowIso } from "../lib/ids";
@@ -201,7 +201,13 @@ export async function submitCampaign(
   // reads the campaign's own flag rather than re-deriving it from the plan, so a
   // mid-flight upgrade/downgrade can't change how this send is targeted or
   // metered (and an upgrade takes effect on the *next* campaign, as expected).
-  await db
+  //
+  // The transition is conditional on the status we read. `campaign` may be
+  // stale by now (the gates above take several round trips), and an
+  // unconditional write would let a second submit re-enter review and enqueue
+  // a second job, or pull a campaign that is already sending back to
+  // pending_review. Zero rows means someone else moved it first.
+  const moved = await db
     .update(campaigns)
     .set({
       status: "pending_review",
@@ -210,7 +216,17 @@ export async function submitCampaign(
       pausedReason: null,
       updatedAt: nowIso(),
     })
-    .where(eq(campaigns.id, campaign.id));
+    .where(
+      and(
+        eq(campaigns.id, campaign.id),
+        eq(campaigns.accountId, account.id),
+        eq(campaigns.status, campaign.status),
+      ),
+    )
+    .returning({ id: campaigns.id });
+  if (moved.length === 0) {
+    throw new HttpError(409, "Campaign cannot be submitted: its status changed. Reload and try again.");
+  }
 
   try {
     await getQueue().send({
@@ -238,6 +254,9 @@ export async function submitCampaign(
 
 export const MIN_SCHEDULE_LEAD_MS = 60_000;
 
+// A draft can be scheduled, and a scheduled campaign can be moved to a new time.
+const SCHEDULABLE_STATUSES = ["draft", "scheduled"] as const satisfies readonly CampaignStatus[];
+
 // Park a campaign to send later. The 15-minute cron sweep releases it into the
 // normal review→send pipeline once the time passes; the gates below are
 // re-checked at that point, since the account may have changed in between.
@@ -247,7 +266,7 @@ export async function scheduleCampaign(
   campaign: Campaign,
   when: Date,
 ): Promise<string> {
-  if (campaign.status !== "draft" && campaign.status !== "scheduled") {
+  if (!(SCHEDULABLE_STATUSES as readonly string[]).includes(campaign.status)) {
     throw new HttpError(409, `Campaign cannot be scheduled from status "${campaign.status}"`);
   }
   if (Number.isNaN(when.getTime())) throw new HttpError(400, "Invalid schedule time");
@@ -260,7 +279,10 @@ export async function scheduleCampaign(
   // The send mode is stamped here for the UI's benefit (a scheduled campaign
   // shows its Sandbox badge while it waits), but it is authoritatively
   // re-derived when the cron releases it.
-  await db
+  //
+  // Conditional on the row still being schedulable: a stale read must not park
+  // a campaign that has meanwhile entered the review and send pipeline.
+  const parked = await db
     .update(campaigns)
     .set({
       status: "scheduled",
@@ -269,7 +291,44 @@ export async function scheduleCampaign(
       pausedReason: null,
       updatedAt: nowIso(),
     })
-    .where(eq(campaigns.id, campaign.id));
+    .where(
+      and(
+        eq(campaigns.id, campaign.id),
+        eq(campaigns.accountId, account.id),
+        inArray(campaigns.status, [...SCHEDULABLE_STATUSES]),
+      ),
+    )
+    .returning({ id: campaigns.id });
+  if (parked.length === 0) {
+    throw new HttpError(409, "Campaign cannot be scheduled: its status changed. Reload and try again.");
+  }
 
   return when.toISOString();
+}
+
+// Cancel a pending schedule, returning the campaign to draft so it can be
+// edited again. Only valid while the campaign is still parked: once the cron
+// release has handed it to review, "unschedule" would knock an in-pipeline
+// campaign back to an editable draft while its mail is going out. Both doors
+// call this, and the write carries the condition, so a stale read cannot do it.
+export async function unscheduleCampaign(
+  db: Db,
+  account: Account,
+  campaign: Campaign,
+): Promise<void> {
+  const conflict = new HttpError(409, "Only scheduled campaigns can be unscheduled");
+  if (campaign.status !== "scheduled") throw conflict;
+
+  const reverted = await db
+    .update(campaigns)
+    .set({ status: "draft", scheduledAt: null, updatedAt: nowIso() })
+    .where(
+      and(
+        eq(campaigns.id, campaign.id),
+        eq(campaigns.accountId, account.id),
+        eq(campaigns.status, "scheduled"),
+      ),
+    )
+    .returning({ id: campaigns.id });
+  if (reverted.length === 0) throw conflict;
 }

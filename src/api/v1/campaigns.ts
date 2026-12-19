@@ -14,6 +14,7 @@ import {
 import { CampaignThemeSchema, safeParseTheme } from "../../lib/theme";
 import { newId, nowIso } from "../../lib/ids";
 import { getAudienceFieldFallbacks } from "../../services/audience-fields";
+import { API_EDITABLE_STATUSES, writeCampaignContent } from "../../services/campaign-write";
 import { footerAddress } from "../../services/footer-address";
 import { renderCampaignEmail, sanitizeHtml } from "../../services/render";
 import { ApiError } from "./errors";
@@ -222,7 +223,7 @@ export async function resolveAudienceId(
 // Statuses a campaign's content may still be edited from. Once it is in review
 // or sending, the body is what recipients are getting — editing it would mean a
 // half-sent campaign whose two halves differ.
-export const EDITABLE_STATUSES = new Set(["draft", "scheduled"]);
+export const EDITABLE_STATUSES = new Set<string>(API_EDITABLE_STATUSES);
 
 // Create a draft. Everything is optional: a campaign starts life incomplete in
 // the composer too (autosave persists partial work), and the completeness a real
@@ -296,32 +297,38 @@ export async function updateCampaign(
       ? await resolveAudienceId(db, accountId, input.audience_id)
       : undefined;
 
-  const [updated] = await db
-    .update(campaigns)
-    .set({
-      ...(input.name !== undefined ? { name: input.name } : {}),
-      ...(input.subject !== undefined ? { subject: input.subject } : {}),
-      ...(input.preview_text !== undefined ? { previewText: input.preview_text || null } : {}),
-      ...(audienceId !== undefined ? { audienceId } : {}),
-      ...(input.segment_id !== undefined ? { segmentId: input.segment_id || null } : {}),
-      ...(input.topic_id !== undefined ? { topicId: input.topic_id || null } : {}),
-      ...(input.footer_text !== undefined ? { footerText: input.footer_text || null } : {}),
-      ...(input.reply_to !== undefined ? { replyTo: input.reply_to || null } : {}),
-      ...(input.theme !== undefined ? { themeJson: JSON.stringify(input.theme) } : {}),
-      ...(content ?? {}),
-      ...(sender
-        ? {
-            senderId: sender.senderId,
-            sendingDomainId: sender.sendingDomainId,
-            fromName: sender.fromName,
-            fromEmail: sender.fromEmail,
-            ...(input.reply_to === undefined ? { replyTo: sender.replyTo } : {}),
-          }
-        : {}),
-      updatedAt: nowIso(),
-    })
-    .where(eq(campaigns.id, campaign.id))
-    .returning();
+  // The check at the top is only a fast refusal: `campaign` was read before the
+  // lookups above and may be stale. The write itself is conditional on the row
+  // still being editable, so an edit can never land on a campaign that a
+  // concurrent submit or cron release has already handed to review.
+  const updated = await writeCampaignContent(db, accountId, campaign.id, API_EDITABLE_STATUSES, {
+    ...(input.name !== undefined ? { name: input.name } : {}),
+    ...(input.subject !== undefined ? { subject: input.subject } : {}),
+    ...(input.preview_text !== undefined ? { previewText: input.preview_text || null } : {}),
+    ...(audienceId !== undefined ? { audienceId } : {}),
+    ...(input.segment_id !== undefined ? { segmentId: input.segment_id || null } : {}),
+    ...(input.topic_id !== undefined ? { topicId: input.topic_id || null } : {}),
+    ...(input.footer_text !== undefined ? { footerText: input.footer_text || null } : {}),
+    ...(input.reply_to !== undefined ? { replyTo: input.reply_to || null } : {}),
+    ...(input.theme !== undefined ? { themeJson: JSON.stringify(input.theme) } : {}),
+    ...(content ?? {}),
+    ...(sender
+      ? {
+          senderId: sender.senderId,
+          sendingDomainId: sender.sendingDomainId,
+          fromName: sender.fromName,
+          fromEmail: sender.fromEmail,
+          ...(input.reply_to === undefined ? { replyTo: sender.replyTo } : {}),
+        }
+      : {}),
+  });
+  if (!updated) {
+    throw new ApiError(
+      409,
+      "invalid_request",
+      "This campaign can no longer be edited: it was submitted or changed while the edit was in flight.",
+    );
+  }
 
   return updated;
 }
