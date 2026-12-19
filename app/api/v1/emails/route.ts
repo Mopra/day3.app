@@ -18,6 +18,7 @@ import {
   findContentReview,
   isBlocking,
   isHardBlock,
+  escalateCachedReview,
   reviewAndStoreContent,
   screenTransactionalContent,
 } from "@/services/content-review";
@@ -290,7 +291,22 @@ export const POST = apiRoute(async (req, ctx) => {
     sendingDomain: domain.domain,
   };
   const fingerprint = contentFingerprint(reviewContent);
-  const cachedReview = await findContentReview(db, account.id, fingerprint);
+  let cachedReview = await findContentReview(db, account.id, fingerprint);
+  // A cached verdict is a floor, not a ceiling: the rows carry no rules
+  // version, so today's deterministic checks are applied to a cache hit too
+  // (escalate-only, no model call). Without this a shape approved before a rule
+  // existed would keep sending on its old verdict.
+  if (cachedReview && !isBlocking(cachedReview, account)) {
+    // Fail open to the stored verdict: a failed re-check must not turn a send
+    // into a 500. The worker runs the same re-check before the mail goes out.
+    try {
+      cachedReview = await escalateCachedReview(db, account, cachedReview, reviewContent);
+    } catch (err) {
+      void logger.reportError("cached review re-check failed; using stored verdict", err, {
+        accountId: account.id,
+      });
+    }
+  }
   if (cachedReview && isBlocking(cachedReview, account)) {
     await countRefusal(db, cachedReview.id);
     throw new ApiError(422, "content_blocked", blockedMessage(cachedReview));

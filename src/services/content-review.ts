@@ -14,9 +14,10 @@
 // different bodies in normal use. So the unit of review here is the CONTENT,
 // not the request:
 //
-//   1. Deterministic checks run inline on every request. They are pure string
-//      work (tens of microseconds), they never call out, and they are what
-//      refuses a blocked fingerprint before it is even stored.
+//   1. Deterministic checks run inline on every request, cached shape or not.
+//      They are pure, bounded string work (well under a millisecond on real
+//      mail), they never call out, and they are what refuses a blocked
+//      fingerprint before it is even stored.
 //   2. The AI pass runs ONCE per distinct fingerprint, in the worker, off the
 //      request path. The first message of a new shape pays a few seconds of
 //      delivery latency; every later message with the same shape is one
@@ -24,6 +25,13 @@
 //   3. The verdict is cached in `content_reviews` keyed by (account,
 //      fingerprint), so a `blocked` verdict earned by message #1 refuses
 //      messages #2 through #16,000 for free.
+//   4. A cached verdict is a FLOOR, never a ceiling. The rows carry no rules
+//      version, so a shape approved before a rule existed would otherwise keep
+//      its old verdict for ever (a cloaked casino mail reviewed `medium` in
+//      December 2026 could have sent again after hidden-text detection
+//      shipped). So today's deterministic checks are applied to every cache
+//      hit, escalate-only: `escalateCachedReview` can make a stored verdict
+//      worse, never better, and never calls the model.
 //
 // FAIL-OPEN vs FAIL-CLOSED. The AI pass fails OPEN (a model outage must not
 // stop a customer's password resets) but the deterministic floor always
@@ -92,12 +100,12 @@ export function toRiskInput(content: TransactionalContent): RiskCheckInput {
 // single name token after a greeting. The words, the host names, and the
 // structure all survive into the hash.
 function normaliseForFingerprint(text: string): string {
-  return text
-    .toLowerCase()
-    // URL query strings and fragments: per-recipient tracking, never content.
-    .replace(/([?#])[^\s"'<>]*/g, "$1")
-    // Email addresses.
-    .replace(/[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}/g, "@")
+  return eraseEmailAddresses(
+    text
+      .toLowerCase()
+      // URL query strings and fragments: per-recipient tracking, never content.
+      .replace(/([?#])[^\s"'<>]*/g, "$1"),
+  )
     // The one word after a greeting: "Hi Alice," and "Hi Bob," are one shape.
     // Without this every name-personalised reset or receipt was a new
     // fingerprint and paid a model call per recipient. Exactly one token, so
@@ -109,6 +117,60 @@ function normaliseForFingerprint(text: string): string {
     .replace(/\d+/g, "#")
     .replace(/\s+/g, " ")
     .trim();
+}
+
+function isEmailLocalChar(c: number): boolean {
+  // [a-z0-9._%+-]
+  return (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c === 46 || c === 95 || c === 37 || c === 43 || c === 45;
+}
+
+function isEmailDomainChar(c: number): boolean {
+  // [a-z0-9.-]
+  return (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c === 46 || c === 45;
+}
+
+/**
+ * Replaces every email address with `@`.
+ *
+ * This returns exactly what
+ * `text.replace(/[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}/g, "@")` returns (the
+ * fingerprint depends on it, so the output may not drift), but in linear time.
+ * That regex is quadratic on a long run of letters with no `@` (ten minutes on
+ * 1 MB), and the fingerprint runs inline on the public API on bodies an
+ * attacker writes. The steps are the regex's own, written out: the local part
+ * is the whole run of local characters before an `@`, and the domain ends at
+ * the LAST dot that has at least two letters after it.
+ */
+export function eraseEmailAddresses(text: string): string {
+  const len = text.length;
+  let out = "";
+  let copied = 0;
+  let from = 0;
+  for (;;) {
+    const at = text.indexOf("@", from);
+    if (at === -1) break;
+    from = at + 1;
+    let localStart = at;
+    while (localStart > copied && isEmailLocalChar(text.charCodeAt(localStart - 1))) localStart--;
+    if (localStart === at) continue;
+    let domainEnd = at + 1;
+    while (domainEnd < len && isEmailDomainChar(text.charCodeAt(domainEnd))) domainEnd++;
+    let end = -1;
+    for (let dot = domainEnd - 1; dot > at + 1; dot--) {
+      if (text.charCodeAt(dot) !== 46) continue;
+      let t = dot + 1;
+      while (t < domainEnd && text.charCodeAt(t) >= 97 && text.charCodeAt(t) <= 122) t++;
+      if (t - (dot + 1) >= 2) {
+        end = t;
+        break;
+      }
+    }
+    if (end === -1) continue;
+    out += text.slice(copied, localStart) + "@";
+    copied = end;
+    from = end;
+  }
+  return out + text.slice(copied);
 }
 
 /**
@@ -315,6 +377,81 @@ export function screenTransactionalContent(content: TransactionalContent): Campa
   return runDeterministicRiskChecks(toRiskInput(content));
 }
 
+const LEVEL_RANK: Record<string, number> = { low: 0, medium: 1, high: 2, blocked: 3 };
+
+function parseStringArray(json: string | null): string[] {
+  if (!json) return [];
+  try {
+    const parsed: unknown = JSON.parse(json);
+    return Array.isArray(parsed) ? parsed.filter((v): v is string => typeof v === "string") : [];
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Applies today's deterministic floor to a verdict stored earlier.
+ *
+ * A cached row has no rules version. Without this, a shape reviewed before a
+ * rule existed keeps the verdict it earned then: the cloaked casino mail of
+ * December 2026 was cached `medium`, and would have sent again once its account
+ * was resumed, hidden-text detection or not.
+ *
+ * ESCALATE-ONLY, like the AI merge: the stored verdict can get worse, never
+ * better. A rule loosened since the row was written does not un-flag it (an
+ * admin does that), and a model verdict is never lowered by a keyword pass.
+ * When the floor has nothing worse to say, the row is returned untouched and
+ * nothing is written.
+ *
+ * It is the deterministic pass only: no model call, no new row, and
+ * `ai_review` / `trust_tier` stay as they were, so the review-trust counts
+ * still describe what the AI did. Pure CPU plus, at most, one guarded UPDATE.
+ */
+export async function escalateCachedReview(
+  db: Db,
+  account: Account,
+  existing: ContentReview,
+  content: TransactionalContent,
+  aiReviewMode?: string,
+): Promise<ContentReview> {
+  const floor = runDeterministicRiskChecks(toRiskInput(content));
+  const hardBlock = existing.hardBlock || isHardBlock(floor);
+  const worseLevel = (LEVEL_RANK[floor.riskLevel] ?? 0) > (LEVEL_RANK[existing.riskLevel] ?? 0);
+  if (!worseLevel && hardBlock === existing.hardBlock) return existing;
+
+  const riskLevel = worseLevel ? floor.riskLevel : existing.riskLevel;
+  const categories = [...new Set([...parseStringArray(existing.categoriesJson), ...floor.categories])];
+  const guidance = [...new Set([...floor.guidance, ...parseStringArray(existing.guidanceJson)])].slice(0, 8);
+  // Keep what the model said, if it said anything, behind today's signals.
+  const aiPart = existing.summary.indexOf("AI review:");
+  const summary = aiPart === -1 ? floor.summary : `${floor.summary} ${existing.summary.slice(aiPart)}`;
+
+  // Guarded on the level it was read at, so two requests racing on the same
+  // shape write once. created_at and blocked_count belong to the shape.
+  await db
+    .update(contentReviews)
+    .set({
+      riskLevel,
+      riskScore: Math.max(existing.riskScore, floor.riskScore),
+      categoriesJson: JSON.stringify(categories),
+      summary,
+      guidanceJson: guidance.length > 0 ? JSON.stringify(guidance) : null,
+      hardBlock,
+      updatedAt: nowIso(),
+    })
+    .where(
+      and(
+        eq(contentReviews.id, existing.id),
+        eq(contentReviews.accountId, account.id),
+        eq(contentReviews.riskLevel, existing.riskLevel),
+        eq(contentReviews.hardBlock, existing.hardBlock),
+      ),
+    );
+  const reread = (await findContentReview(db, account.id, existing.fingerprint)) ?? existing;
+  await afterStore(db, account, reread, aiReviewMode);
+  return reread;
+}
+
 /** What the AI pass did for a stored row. Mirrors content_reviews.ai_review. */
 export type AiReviewState = "reviewed" | "failed" | "sampled_out" | "off";
 
@@ -368,8 +505,10 @@ export async function reviewAndStoreContent(
   const fingerprint = contentFingerprint(content);
   const input = toRiskInput(content);
 
-  const existing = await findContentReview(db, accountId, fingerprint);
-  if (existing) {
+  const cached = await findContentReview(db, accountId, fingerprint);
+  if (cached) {
+    // The stored verdict is a floor: today's deterministic checks still apply.
+    const existing = await escalateCachedReview(db, account, cached, content, aiReviewMode);
     // A shape stored while the account was trusted skipped the model. If the
     // account has since lost that trust (a flag, a reputation warning, a
     // pause), this send is the moment to pay for the review it skipped:

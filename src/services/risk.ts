@@ -1,4 +1,12 @@
+import {
+  allTextVisible,
+  analyzeTextVisibility,
+  describeHiddenReasons,
+  type TextVisibility,
+} from "../lib/hidden-text";
 import { logger } from "../lib/logger";
+import { resolveTheme, type CampaignTheme, type CampaignThemeInput } from "../lib/theme";
+import { sanitizeHtml, wrapEmailDocument } from "./render";
 import { aiReviewCampaign, type AiRiskVerdict } from "./risk-ai";
 import { sharedSandboxDomain } from "./shared-domain";
 
@@ -36,6 +44,18 @@ export type RiskCheckInput = {
    */
   fromName?: string | null;
   sendingDomain: string;
+  /**
+   * Set by the paths whose body ships through `renderCampaignEmail` (campaigns
+   * and automation send nodes), with the theme it will be wrapped in. Those
+   * bodies are sanitized at send (no `style`, no `<style>`) and wrapped in the
+   * themed document, so "can the recipient see this text" is asked of that
+   * document (`wrapEmailDocument`): white text is hidden on the default card
+   * and perfectly readable on a dark one or on a transparent card over a dark
+   * page.
+   *
+   * Left out for the transactional API, whose HTML ships exactly as written.
+   */
+  campaignRender?: { theme?: CampaignThemeInput | CampaignTheme | null } | null;
 };
 
 type Signal = {
@@ -145,16 +165,87 @@ export function extractLinks(html: string): string[] {
   return links;
 }
 
+const IMG_OPEN = /<img/gi;
+const SRC_PREFIX = /\ssrc\s*=\s*["']/gi;
+const ANY_QUOTE = /["']/g;
+
 /**
- * Every `src=` in the HTML — images, which is where a lifted template's
+ * Every `src=` in the HTML: images, which is where a lifted template's
  * original tracking pixel survives.
+ *
+ * This returns exactly what
+ * `/<img[^>]*\ssrc\s*=\s*["']([^"']+)["']/gi` returns (the content
+ * fingerprint hashes these hosts, so the result may not drift), but in linear
+ * time. That regex is quadratic on a body of `<img` with no `>`: each one
+ * rescans to the end of the document, and this runs inline on the public API
+ * on bodies an attacker writes. The steps below are the regex's own search
+ * order written out: the last ` src=` before the tag's `>` wins, an earlier one
+ * is tried if its value never closes, and when a tag has no usable `src`
+ * nothing inside it can have one either, so the search resumes after it.
  */
 export function extractImageSources(html: string): string[] {
   const out: string[] = [];
-  const re = /<img[^>]*\ssrc\s*=\s*["']([^"']+)["']/gi;
-  let m: RegExpExecArray | null;
-  while ((m = re.exec(html)) !== null) out.push(m[1]);
+  const len = html.length;
+  let from = 0;
+  // Once a search for a closing quote reaches the end, no later one succeeds.
+  let noQuoteFrom = len + 1;
+  for (;;) {
+    IMG_OPEN.lastIndex = from;
+    const img = IMG_OPEN.exec(html);
+    if (!img) break;
+    const regionStart = img.index + 4;
+    const gt = html.indexOf(">", regionStart);
+    const regionEnd = gt === -1 ? len : gt;
+    const region = html.slice(regionStart, regionEnd);
+
+    const valueStarts: number[] = [];
+    SRC_PREFIX.lastIndex = 0;
+    let prefix: RegExpExecArray | null;
+    while ((prefix = SRC_PREFIX.exec(region)) !== null) {
+      valueStarts.push(regionStart + prefix.index + prefix[0].length);
+    }
+
+    let matchedEnd = -1;
+    for (let k = valueStarts.length - 1; k >= 0 && matchedEnd === -1; k--) {
+      const start = valueStarts[k];
+      if (start >= noQuoteFrom) continue;
+      ANY_QUOTE.lastIndex = start;
+      const close = ANY_QUOTE.exec(html);
+      if (!close) {
+        noQuoteFrom = start;
+        continue;
+      }
+      if (close.index === start) continue; // src="": the value needs a character
+      out.push(html.slice(start, close.index));
+      matchedEnd = close.index + 1;
+    }
+
+    if (matchedEnd !== -1) from = matchedEnd;
+    else if (gt === -1) break;
+    else from = gt + 1;
+  }
   return out;
+}
+
+/**
+ * Does this string start with `http:` or `https:` as the URL parser sees it?
+ * The parser drops leading spaces and control characters, and tabs and
+ * newlines anywhere, before it reads the scheme, so `h(tab)ttp://x` is an http
+ * URL to a mail client. This must agree, or a link could hide its host from
+ * the review.
+ */
+function startsWithHttpScheme(raw: string): boolean {
+  let scheme = "";
+  let leading = true;
+  for (let i = 0; i < raw.length && scheme.length < 6; i++) {
+    const c = raw.charCodeAt(i);
+    if (c === 9 || c === 10 || c === 13) continue;
+    if (leading && c <= 32) continue;
+    leading = false;
+    scheme += raw[i];
+  }
+  const lower = scheme.toLowerCase();
+  return lower.startsWith("http:") || lower === "https:";
 }
 
 /**
@@ -162,8 +253,14 @@ export function extractImageSources(html: string): string[] {
  * (relative URLs, `cid:`, `data:`, `mailto:`, junk).
  */
 export function urlHost(raw: string): string | null {
+  // `new URL` throws on anything that is not absolute, and a throw costs
+  // microseconds: a hostile body of 100,000 relative links spent a second in
+  // here. So the scheme is checked first, the way the URL parser reads it.
+  const trimmed = raw.trim();
+  if (!startsWithHttpScheme(trimmed)) return null;
+  if (!URL.canParse(trimmed)) return null;
   try {
-    const u = new URL(raw.trim());
+    const u = new URL(trimmed);
     if (u.protocol !== "http:" && u.protocol !== "https:") return null;
     return u.hostname.toLowerCase().replace(/\.$/, "");
   } catch {
@@ -501,6 +598,52 @@ const SIGNALS: Signal[] = [
   },
 ];
 
+// Substantial hidden text scores `high` on its own. It is not a keyword that
+// might mean something else: several hundred characters the sender took the
+// trouble to make invisible, measured from the markup. A campaign carrying it
+// is held for a manual check; on the transactional path `high` refuses nobody
+// (see isBlocking in content-review.ts) and the verdict lands in the admin
+// queue. Thresholds for "substantial" live in lib/hidden-text.ts.
+const HIDDEN_TEXT_SCORE = 70;
+
+const HIDDEN_TEXT_FIX =
+  "Remove the hidden text, or make it visible. What the recipient sees has to be the whole email: text they cannot see (the same colour as its background, display:none, a zero font size, pushed off screen) is not allowed. A short hidden preview line (preheader) is fine.";
+
+const HIDDEN_TEXT_CLOAK_FIX =
+  "Put the message in the visible part of the email. Almost all the text in this one is hidden from the recipient, who sees little more than an image or a link, and an email built that way cannot be delivered.";
+
+/**
+ * What the recipient can read in this email, and what is in the markup but
+ * invisible to them. Shared by the deterministic floor (the hidden-text signal)
+ * and the AI pass (which is handed the visible text to judge), so both look at
+ * the same split.
+ */
+export function textVisibility(input: RiskCheckInput): TextVisibility {
+  // A campaign body is judged as the document that ships: sanitized, then
+  // wrapped by the same `wrapEmailDocument` the send uses. Rebuilding the
+  // theme's colours by hand got it wrong (a transparent card over a dark page
+  // read as white), so the wrapper itself is the source of truth: page and
+  // card backgrounds, text, heading and link colours all reach the scanner
+  // exactly as the recipient's client gets them. The footer is appended
+  // outside this, so it never pads the visible text.
+  let html = input.htmlBody;
+  try {
+    if (input.campaignRender) {
+      html = wrapEmailDocument(sanitizeHtml(input.htmlBody), resolveTheme(input.campaignRender.theme));
+    }
+    return analyzeTextVisibility(html);
+  } catch (err) {
+    // The scanner fails open by itself (budget, malformed markup, a bug). This
+    // catches whatever happens around it: the review must never depend on the
+    // detector, so a body it cannot read is reviewed as all visible.
+    void logger.reportError("hidden-text analysis failed; treating the body as visible", err, {
+      fromEmail: input.fromEmail,
+      sendingDomain: input.sendingDomain,
+    });
+    return allTextVisible(input.htmlBody);
+  }
+}
+
 function actionFor(riskLevel: RiskLevel): CampaignRiskReview["recommendedAction"] {
   return riskLevel === "low" ? "approve" : riskLevel === "medium" ? "manual_review" : "block";
 }
@@ -520,6 +663,23 @@ export function runDeterministicRiskChecks(input: RiskCheckInput): CampaignRiskR
       guidance.push(signal.fix);
       score += signal.score;
     }
+  }
+
+  // Hidden text. The keyword signals above deliberately read EVERYTHING,
+  // hidden or not: each can only add to the verdict, so text nobody sees can
+  // never talk the floor down, and a prohibited promotion parked in a hidden
+  // block still counts. What hidden text could do was pad an empty email into
+  // looking like a newsletter, and that is what is measured here. A short
+  // preheader is below the thresholds and produces nothing at all.
+  const visibility = textVisibility(input);
+  if (visibility.level !== "none") {
+    categories.add("hidden_text");
+    reasons.push(
+      `Hidden text the recipient cannot see (about ${visibility.hiddenChars} characters, ` +
+        `${Math.round(visibility.hiddenShare * 100)}% of the text: ${describeHiddenReasons(visibility.reasons)})`,
+    );
+    guidance.push(HIDDEN_TEXT_FIX);
+    score += HIDDEN_TEXT_SCORE;
   }
 
   score = Math.min(score, 100);
@@ -600,6 +760,29 @@ export function runDeterministicRiskChecks(input: RiskCheckInput): CampaignRiskR
   if (asksOrThreatens && categories.has("disposable_cta")) {
     categories.add("phishing_like");
     categories.add("phishing_pair");
+    riskLevel = "blocked";
+    score = 100;
+  }
+
+  // Hidden text standing in for the email. A block of text the recipient
+  // cannot see, and next to nothing that they can (an image, a link), has no
+  // innocent reading: the visible email is the image, and the text exists for
+  // reviewers and spam filters. That is the December 2026 casino run: one
+  // banner linking to a sign-up page, and several hundred words of an
+  // unrelated newsletter in black on black underneath. It scored `medium` on
+  // its filler and went out.
+  //
+  // `blocked`, like a prohibited industry, and deliberately NOT `phishing_pair`:
+  // a campaign or an automation is refused for everyone, and transactional mail
+  // is refused inside the new-account ramp, which is where this lives (that
+  // account was three days old). An established sender's transactional mail
+  // still sends and lands in the admin queue, and nobody's workspace is
+  // auto-paused, because the detector is new and approximates a mail client's
+  // CSS. Promote it to a hard block in isHardBlock once it has met real mail.
+  if (visibility.level === "cloak") {
+    categories.add("hidden_text_cloak");
+    reasons.push("Almost nothing in this email is visible to the recipient except an image or a link");
+    guidance.push(HIDDEN_TEXT_CLOAK_FIX);
     riskLevel = "blocked";
     score = 100;
   }

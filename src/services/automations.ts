@@ -984,6 +984,9 @@ export async function publishAutomation(
         // sending domain, which leans every review toward impersonation.
         fromName: automation.fromName ?? null,
         sendingDomain: domain?.domain ?? "",
+        // Send nodes render like campaigns: sanitized, inside the automation's
+        // theme. Hidden-text detection needs that theme's colours.
+        campaignRender: { theme: safeParseTheme(automation.themeJson) },
       },
       process.env.AI_REVIEW_MODE,
     );

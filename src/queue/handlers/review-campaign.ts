@@ -4,6 +4,7 @@ import { accounts, campaigns, riskReviews, sendingDomains } from "../../db/schem
 import { newId, nowIso } from "../../lib/ids";
 import { logJob } from "../../lib/job-log";
 import { logger } from "../../lib/logger";
+import { safeParseTheme } from "../../lib/theme";
 import { audienceMix, isNewAccount, newAccountHoldReason } from "../../services/new-account-hold";
 import { notifyAccount } from "../../services/notifications";
 import { campaignRecipientScope } from "../../services/recipient-scope";
@@ -44,6 +45,9 @@ export async function reviewCampaign(
       fromEmail: campaign.fromEmail,
       fromName: campaign.fromName,
       sendingDomain: domain?.domain ?? "",
+      // The body ships sanitized inside the theme wrapper, so hidden-text
+      // detection has to measure it against the theme's colours.
+      campaignRender: { theme: safeParseTheme(campaign.themeJson) },
     },
     aiReviewMode,
   );

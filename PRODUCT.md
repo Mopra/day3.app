@@ -8,7 +8,7 @@
 > **Keep it current.** This document MUST be updated whenever a feature, flow,
 > price, limit, or integration changes. See [Maintaining this document](#maintaining-this-document).
 >
-> Last verified against the codebase: **2026-12-06**.
+> Last verified against the codebase: **2026-12-19**.
 
 ---
 
@@ -475,7 +475,7 @@ the fallback cron's nominal period with the exact one, without resetting usage.
   (Account-wide and per-campaign rates, including opens, live on the Metrics page — §6.10.)
 - **Risk review** runs before send: deterministic content checks (prohibited industries,
   phishing language, purchased-list/cold-outreach signals, link shorteners, misleading
-  subjects, sender-identity mismatch, …) plus an optional AI pass (`AI_REVIEW_MODE=ai`,
+  subjects, sender-identity mismatch, hidden text, …) plus an optional AI pass (`AI_REVIEW_MODE=ai`,
   via OpenRouter on Claude Haiku 5.5 at low effort by default) that judges intent/context
   and can only **escalate** the deterministic verdict, never lower it, so content-embedded
   prompt injection has nothing to gain. The AI pass fails open (a model outage falls back
@@ -505,6 +505,17 @@ the fallback cron's nominal period with the exact one, without resetting usage.
   and a one-click **Duplicate & fix** path (blocked campaigns themselves are immutable);
   medium-risk campaigns still send but surface the guidance as suggestions for the next
   send. The team also reviews flagged campaigns, so false alarms can be released manually.
+  **Hidden text** (since 2026-12-19): the review reads what the recipient sees. Text
+  the recipient cannot see (the same colour as its background, `display:none`, a zero
+  font size, a collapsed box, pushed off screen) is measured, and the AI pass judges the
+  visible text only, with any hidden text shown to it separately and labelled. A short
+  hidden preview line (preheader) is normal and never flagged. A substantial hidden
+  block (at least 400 letters and digits, and at least 20% of the email's text) rates
+  the email `high` on its own, so a campaign is held. When the visible body is also
+  nearly empty (under 80 characters: an image or a link), the email is `blocked`: a
+  campaign or automation is refused, and transactional mail is refused for an account
+  inside the 14-day ramp. An established sender's transactional mail is flagged for
+  admin review and still sends. Details: `docs/content-review.md`.
 
 ### 6.2 AI assist (optional)
 AI features are **optional and gated** — if no AI key is configured, the AI UI is
