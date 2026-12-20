@@ -109,6 +109,11 @@ export async function seedAccount(db: Db, overrides: Partial<Account> = {}): Pro
     monthlyEmailSentCount: 0,
     sendingEnabled: true,
     riskStatus: "normal",
+    // And APPROVED to send: real new accounts start `pending` (the schema
+    // default) and cannot mail a stranger until an operator approves them
+    // (lib/sending-approval.ts). Tests about that gate pass
+    // `sendingApprovalStatus: "pending"` to opt back in.
+    sendingApprovalStatus: "approved",
     // Seeded accounts are ESTABLISHED by default: `createdAt` is now, which
     // would otherwise put every test account in the new-account ramp's first
     // tier (services/send-ramp.ts) and cap it at 250 emails a day. Tests about

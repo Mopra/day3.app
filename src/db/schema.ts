@@ -11,6 +11,7 @@ import {
   uniqueIndex,
 } from "drizzle-orm/pg-core";
 import type { FormField } from "../lib/form-fields";
+import type { SendingApprovalStatus } from "../lib/sending-approval";
 
 // IDs are app-generated prefixed strings (acc_, aud_, sub_, cmp_, ...) — see
 // lib/ids.ts. Timestamps are native `timestamptz` columns; Drizzle surfaces them
@@ -43,6 +44,25 @@ export const accounts = pgTable(
     sendingEnabled: boolean("sending_enabled").notNull().default(false),
     riskStatus: text("risk_status").notNull().default("normal"),
     pausedReason: text("paused_reason"),
+
+    // --- manual sending approval (lib/sending-approval.ts) -----------------
+    // Every new account is reviewed by a person before it may put mail in a
+    // stranger's inbox: `pending` (the default), `approved` or `declined`.
+    // Independent of the plan (paying does not approve an account) and of
+    // riskStatus (a pause is the stronger block and is checked first). Sandbox
+    // sends to the org's own members never need it. Migration 0046 set every
+    // account that existed at the time to `approved`.
+    sendingApprovalStatus: text("sending_approval_status")
+      .$type<SendingApprovalStatus>()
+      .notNull()
+      .default("pending"),
+    // The customer's answers from the request form, kept as written.
+    approvalUseCase: text("approval_use_case"),
+    approvalWebsite: text("approval_website"),
+    approvalContactSource: text("approval_contact_source"),
+    // When the request was (last) submitted, and when an operator decided.
+    approvalRequestedAt: tstz("approval_requested_at"),
+    approvalDecidedAt: tstz("approval_decided_at"),
 
     // --- new-account send ramp (services/send-ramp.ts) --------------------
     // A rolling daily counter, reset lazily when `dailySentDate` is no longer
@@ -1128,6 +1148,9 @@ export const NOTIFICATION_KINDS = [
   // and nothing else tells them: the visitor saw "check your inbox" and the
   // owner just sees signups that never confirm. Throttled to once a day.
   "form_confirmation_blocked",
+  // An operator decided the account's sending request (services/sending-approval.ts).
+  "sending_approved",
+  "sending_declined",
 ] as const;
 export type NotificationKind = (typeof NOTIFICATION_KINDS)[number];
 
