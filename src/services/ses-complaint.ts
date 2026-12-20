@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 // How one SES complaint notification against a transactional (API) message is
 // attributed. Plain rules, no database: the SES webhook route applies them.
 //
-// A transactional message can carry up to 50 To addresses in ONE SES message.
+// A transactional message can carry several To addresses in ONE SES message.
 // When one of those recipients presses "report spam", the mailbox provider's
 // feedback report names the message, not the person, so SES lists EVERY
 // recipient of the message in `complainedRecipients` under a single
@@ -14,9 +14,17 @@ import { createHash } from "node:crypto";
 // So:
 //   - exactly one address named: we know who complained. Attribute it to that
 //     address and suppress it, as always.
-//   - more than one address named: ambiguous. It is ONE complaint against the
+//   - more than one address named: ambiguous. It is ONE report against the
 //     message, attributed to nobody, and nobody is suppressed (suppressing all
-//     of them would silently cut off up to 49 people who did nothing).
+//     of them would silently cut off people who did nothing).
+//
+// Attribution and weight are separate questions. SES charges the shared sending
+// account for every recipient a report names, so the reputation math in
+// services/health.ts does the same (TX_BAD_RECIPIENT_COUNT_SQL), and asks for
+// more than one separate report before a complaint tier fires, which is what
+// keeps a single "report spam" click from pausing anyone. Counting an ambiguous
+// report as one complaint let a workspace hide its complaint rate by packing 47
+// recipients into each message: SES counted 182, Day3 counted 5.
 export type ComplaintAttribution =
   | { kind: "single"; address: string }
   | { kind: "ambiguous"; addresses: string[] };

@@ -249,9 +249,13 @@ export async function POST(req: NextRequest) {
 //     notification reports. An early return on the message's aggregate status
 //     would suppress only the first bounced address of fifty and leave the rest
 //     mailable — the failure mode this shape exists to avoid.
-// The message-level status flip and the health recompute are the only
-// once-per-message steps, and both are already idempotent (guarded UPDATE /
-// normal→paused transition).
+// The message-level status flip is the only once-per-message step. The health
+// recompute is NOT: it runs for every notification that recorded something
+// new. It used to run only when the message's status flipped, so the second
+// bounce or complaint on a message never re-judged the account, and a workspace
+// packing dozens of recipients into each message was judged once per message
+// however many of its recipients went wrong. Redeliveries record nothing new
+// and skip it; the pause itself is a guarded normal→paused transition.
 async function handleTransactionalEvent(
   db: Db,
   email: TransactionalEmail,
@@ -364,9 +368,11 @@ async function handleTransactionalEvent(
           ),
         )
         .returning({ id: transactionalEmails.id });
-      // Health only on the transition — it's an account-wide aggregate query,
-      // pointless to re-run for each of fifty recipients of one message.
-      if (flipped.length > 0) await enforceAccountHealth(db, email.accountId);
+      // Once per notification that added a bounce, not once per message: the
+      // bounce that crosses the pause line is rarely the message's first.
+      if (fresh.length > 0 || flipped.length > 0) {
+        await enforceAccountHealth(db, email.accountId);
+      }
     }
     return new Response("OK", { status: 200 });
   }
@@ -376,9 +382,11 @@ async function handleTransactionalEvent(
     const attribution = attributeComplaint(
       reportedAddresses(complaint.complainedRecipients, email),
     );
+    let recordedNew: boolean;
     if (attribution.kind === "single") {
       // We know who complained: record it against that address and suppress it.
       const fresh = await record("complaint", [attribution.address]);
+      recordedNew = fresh.length > 0;
       await emitPerAddress(fresh, (address, eventId) => ({
         type: "email.complained",
         accountId: email.accountId,
@@ -396,12 +404,14 @@ async function handleTransactionalEvent(
     } else {
       // SES named several recipients of one message under one feedback report:
       // it cannot tell which of them complained (see services/ses-complaint.ts).
-      // That is ONE complaint, so it is ONE event row with no address, and
-      // nobody is suppressed. The deterministic id is what makes a redelivery a
-      // no-op, since the dedupe index cannot match on a NULL email. No outbound
-      // email.complained webhook either: its payload names the address that
-      // complained, and there is none to name.
-      await db
+      // That is ONE report, so it is ONE event row with no address, and nobody
+      // is suppressed. The reputation math still charges it for every recipient
+      // it names, as SES does (TX_BAD_RECIPIENT_COUNT_SQL in services/health.ts
+      // reads the names out of the payload stored here). The deterministic id
+      // is what makes a redelivery a no-op, since the dedupe index cannot match
+      // on a NULL email. No outbound email.complained webhook either: its
+      // payload names the address that complained, and there is none to name.
+      const inserted = await db
         .insert(emailEvents)
         .values({
           id: ambiguousComplaintEventId(
@@ -418,7 +428,9 @@ async function handleTransactionalEvent(
           payloadJson: rawMessage,
           createdAt: now,
         })
-        .onConflictDoNothing();
+        .onConflictDoNothing()
+        .returning({ id: emailEvents.id });
+      recordedNew = inserted.length > 0;
     }
     const flipped = await db
       .update(transactionalEmails)
@@ -430,7 +442,8 @@ async function handleTransactionalEvent(
         ),
       )
       .returning({ id: transactionalEmails.id });
-    if (flipped.length > 0) await enforceAccountHealth(db, email.accountId);
+    // Every new report re-judges the account, not only a message's first one.
+    if (recordedNew || flipped.length > 0) await enforceAccountHealth(db, email.accountId);
     return new Response("OK", { status: 200 });
   }
 

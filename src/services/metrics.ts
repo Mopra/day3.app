@@ -30,7 +30,7 @@ import {
   MIN_COMPLAINED_FOR_PAUSE,
   MIN_COMPLAINED_FOR_WARNING,
   MIN_FLAGGED_CAMPAIGNS_FOR_PAUSE,
-  TX_BAD_ADDRESS_COUNT_SQL,
+  TX_BAD_RECIPIENT_COUNT_SQL,
   computeAccountHealth,
 } from "./health";
 
@@ -217,7 +217,7 @@ async function transactionalBadAddresses(
     .select({
       fromEmail: transactionalEmails.fromEmail,
       eventType: emailEvents.eventType,
-      count: TX_BAD_ADDRESS_COUNT_SQL.as("count"),
+      count: TX_BAD_RECIPIENT_COUNT_SQL.as("count"),
     })
     .from(emailEvents)
     .innerJoin(transactionalEmails, eq(emailEvents.transactionalEmailId, transactionalEmails.id))

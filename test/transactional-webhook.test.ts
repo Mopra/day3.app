@@ -249,7 +249,8 @@ describe("SES webhook — transactional emails", () => {
   // The regression: one POST /v1/emails message to 46 addresses, one recipient
   // pressed "report spam". SES cannot say which, so its notification listed all
   // 46 under one feedbackId. That used to be 46 complaints of 1,924 sends
-  // (2.39%) and an account pause at the 0.3% line. It is one complaint.
+  // (2.39%) and an account pause at the 0.3% line. It is ONE report: it weighs
+  // 46 in the rate, as SES charges it, but one report never warns or pauses.
   describe("a complaint SES cannot attribute to one recipient", () => {
     const recipients = Array.from({ length: 46 }, (_, i) => `r${i}@example.com`);
     const ambiguous = (feedbackId: string, listed: string[] = recipients) => ({
@@ -284,7 +285,7 @@ describe("SES webhook — transactional emails", () => {
       );
     }
 
-    it("counts ONE complaint, suppresses nobody and does not pause the account", async () => {
+    it("counts ONE report, suppresses nobody and does not pause the account", async () => {
       const { account, id } = await seedSentEmail(currentDb, recipients);
       await seedVolume(currentDb, account.id);
 
@@ -314,8 +315,10 @@ describe("SES webhook — transactional emails", () => {
 
       const health = await computeAccountHealth(currentDb, account.id);
       expect(health.attempted).toBe(1924);
-      expect(health.complained).toBe(1);
-      expect(health.bySource.find((s) => s.source === "api")?.complained).toBe(1);
+      expect(health.complaintReports).toBe(1);
+      // What SES charges the shared account for this report.
+      expect(health.complained).toBe(46);
+      expect(health.bySource.find((s) => s.source === "api")?.complained).toBe(46);
       expect(health.status).toBe("normal");
 
       const after = (await currentDb.query.accounts.findFirst({
@@ -337,30 +340,167 @@ describe("SES webhook — transactional emails", () => {
         .from(emailEvents)
         .where(eq(emailEvents.transactionalEmailId, id));
       expect(events).toHaveLength(1);
-      expect((await computeAccountHealth(currentDb, account.id)).complained).toBe(1);
+      const health = await computeAccountHealth(currentDb, account.id);
+      expect(health.complaintReports).toBe(1);
+      expect(health.complained).toBe(46);
     });
 
-    it("two different feedback reports on one message are two complaints", async () => {
+    it("two different feedback reports on one message are two reports", async () => {
       const { account } = await seedSentEmail(currentDb, recipients);
 
       await post(ambiguous("fb-1"));
       await post(ambiguous("fb-2"));
 
-      expect((await computeAccountHealth(currentDb, account.id)).complained).toBe(2);
+      const health = await computeAccountHealth(currentDb, account.id);
+      expect(health.complaintReports).toBe(2);
+      expect(health.complained).toBe(92);
     });
 
-    it("a report naming only some of the recipients is still one unattributed complaint", async () => {
+    it("a report naming only some of the recipients weighs only those, and suppresses nobody", async () => {
       const { account } = await seedSentEmail(currentDb, recipients);
 
       await post(ambiguous("fb-1", recipients.slice(0, 2)));
 
-      expect((await computeAccountHealth(currentDb, account.id)).complained).toBe(1);
+      const health = await computeAccountHealth(currentDb, account.id);
+      expect(health.complaintReports).toBe(1);
+      expect(health.complained).toBe(2);
       const suppressed = await currentDb
         .select()
         .from(suppressionEntries)
         .where(eq(suppressionEntries.accountId, account.id));
       expect(suppressed).toHaveLength(0);
     });
+  });
+});
+
+// 2026-12-20: a workspace sent 3,901 recipients through POST /v1/emails as 97
+// messages of up to 47 addresses. Five spam reports named 182 recipients. SES
+// counted 182 complaints and paused the whole platform; Day3 counted 5 (0.13%)
+// and never reached its own pause line.
+describe("SES webhook: reputation is judged per recipient, on every notification", () => {
+  const riskStatus = async (accountId: string) =>
+    (await currentDb.query.accounts.findFirst({ where: eq(accounts.id, accountId) }))!.riskStatus;
+
+  async function seedMessages(db: Db, accountId: string, sizes: number[], prefix: string) {
+    const now = nowIso();
+    const rows = sizes.map((size, n) => ({
+      id: newId("eml"),
+      accountId,
+      fromEmail: "notify@updates.test.co",
+      to: Array.from({ length: size }, (_, i) => `${prefix}${n}-${i}@example.com`),
+      subject: "Hello",
+      htmlBody: "<p>hi</p>",
+      status: "delivered" as const,
+      provider: "ses",
+      providerMessageId: `${prefix}-msg-${n}`,
+      sentAt: now,
+      createdAt: now,
+      updatedAt: now,
+    }));
+    await db.insert(transactionalEmails).values(rows);
+    return rows;
+  }
+
+  it("pauses on packed messages: each report weighs the recipients it names", async () => {
+    const account = await seedAccount(currentDb);
+    await seedDomain(currentDb, account.id);
+    // 20 messages of 47 recipients: 940 sends.
+    const messages = await seedMessages(currentDb, account.id, Array(20).fill(47), "p");
+    const report = (n: number) =>
+      post({
+        eventType: "Complaint",
+        mail: { messageId: messages[n].providerMessageId, destination: messages[n].to },
+        complaint: {
+          feedbackId: `fb-${n}`,
+          complainedRecipients: messages[n].to.map((emailAddress) => ({ emailAddress })),
+        },
+      });
+
+    // One report: 47 of 940 is 5%, but one click is never a pattern.
+    await report(0);
+    let health = await computeAccountHealth(currentDb, account.id);
+    expect(health.attempted).toBe(940);
+    expect(health.complained).toBe(47);
+    expect(health.status).toBe("normal");
+
+    // Two reports warn, three pause. Counted one per report this would be
+    // 3 of 940 (0.32%) under the five-complaint floor, and nothing would fire.
+    await report(1);
+    health = await computeAccountHealth(currentDb, account.id);
+    expect(health.status).toBe("warning");
+    expect(await riskStatus(account.id)).toBe("normal");
+
+    await report(2);
+    expect(await riskStatus(account.id)).toBe("paused");
+    const after = (await currentDb.query.accounts.findFirst({
+      where: eq(accounts.id, account.id),
+    }))!;
+    expect(after.sendingEnabled).toBe(false);
+    expect(after.pausedReason).toMatch(/141 complaints of 940 sent/);
+
+    // Nobody was suppressed: no report could say who complained.
+    const suppressed = await currentDb
+      .select()
+      .from(suppressionEntries)
+      .where(eq(suppressionEntries.accountId, account.id));
+    expect(suppressed).toHaveLength(0);
+  });
+
+  it("a complaint from a later recipient of an already-complained message still pauses", async () => {
+    // The health check used to run only when the MESSAGE's status flipped, so
+    // only the first complaint on a message ever re-judged the account.
+    const account = await seedAccount(currentDb);
+    await seedDomain(currentDb, account.id);
+    const [message] = await seedMessages(currentDb, account.id, [10], "m");
+    await seedMessages(currentDb, account.id, Array(99).fill(10), "v"); // 1,000 sends in all
+    const complain = (address: string) =>
+      post({
+        eventType: "Complaint",
+        mail: { messageId: message.providerMessageId, destination: message.to },
+        complaint: { feedbackId: `fb-${address}`, complainedRecipients: [{ emailAddress: address }] },
+      });
+
+    // Recipients 2 to 5 of the message. The first flips the message's status.
+    for (const address of message.to.slice(1, 5)) await complain(address);
+    expect(await riskStatus(account.id)).toBe("normal"); // 4 of 1,000, under the floor of 5
+
+    // A redelivery records nothing new and changes nothing.
+    await complain(message.to[4]);
+    expect(await riskStatus(account.id)).toBe("normal");
+
+    // The fifth complaint, from the message's sixth recipient: 0.5%.
+    await complain(message.to[5]);
+    expect(await riskStatus(account.id)).toBe("paused");
+
+    const health = await computeAccountHealth(currentDb, account.id);
+    expect(health.complained).toBe(5);
+    expect(health.complaintReports).toBe(5);
+    // Each complainant was attributed and suppressed.
+    const suppressed = await currentDb
+      .select()
+      .from(suppressionEntries)
+      .where(eq(suppressionEntries.accountId, account.id));
+    expect(suppressed.map((s) => s.email).sort()).toEqual([...message.to.slice(1, 6)].sort());
+  });
+
+  it("a bounce from a later recipient of an already-bounced message still pauses", async () => {
+    const account = await seedAccount(currentDb);
+    await seedDomain(currentDb, account.id);
+    // One old-style 60-recipient message plus 500 clean sends: 560 in all.
+    const [message] = await seedMessages(currentDb, account.id, [60], "b");
+    await seedMessages(currentDb, account.id, Array(50).fill(10), "c");
+    const bounce = (address: string) =>
+      post({
+        eventType: "Bounce",
+        mail: { messageId: message.providerMessageId, destination: [address] },
+        bounce: { bounceType: "Permanent", bouncedRecipients: [{ emailAddress: address }] },
+      });
+
+    for (const address of message.to.slice(0, 49)) await bounce(address);
+    expect(await riskStatus(account.id)).toBe("normal"); // 49 bounces, under the floor of 50
+
+    await bounce(message.to[49]); // 50 of 560 is 8.9%
+    expect(await riskStatus(account.id)).toBe("paused");
   });
 });
 

@@ -77,6 +77,16 @@ export const MIN_COMPLAINED_FOR_WARNING = 2;
 export const MIN_BOUNCED_FOR_PAUSE = 50;
 export const MIN_COMPLAINED_FOR_PAUSE = 5;
 
+// Complaints are weighed the way SES weighs them, per recipient NAMED in a
+// spam report (see TX_BAD_RECIPIENT_COUNT_SQL below), so one report on a
+// multi-recipient API message can carry the whole count floor on its own. One
+// person pressing "report spam" must still never warn or pause a workspace,
+// so each complaint tier also needs this many SEPARATE reports behind it. A
+// campaign or single-recipient complaint is one report naming one recipient,
+// so for those senders these floors never bite before the counts above do.
+export const MIN_COMPLAINT_REPORTS_FOR_WARNING = 2;
+export const MIN_COMPLAINT_REPORTS_FOR_PAUSE = 3;
+
 // Escalation. One campaign paused for its own bounce rate is a heads-up; a
 // second one inside the window, while the account is still over the warning
 // line, is a pattern (the tenant keeps importing lists that bounce), and the
@@ -120,7 +130,12 @@ export type HealthSourceCounts = {
 export type AccountHealth = {
   attempted: number;
   bounced: number;
+  // Recipients named in spam reports: the number SES charges the shared
+  // sending account, and the numerator of complaintRate.
   complained: number;
+  // Separate spam reports behind that number. Lower than `complained` only
+  // when a report on a multi-recipient API message named several recipients.
+  complaintReports: number;
   // Addresses whose mailbox provider refused the message as spam — counted
   // account-wide off email_events, because a content rejection never flips a
   // ledger row's status (it is a soft bounce) and reputation is account-wide
@@ -161,9 +176,28 @@ const RECIPIENT_SOURCE_SQL = sql<HealthSource>`case when ${campaignRecipients.ca
 // recipients of one message under one feedback report and cannot say which of
 // them complained, so the webhook records it as a single row with a NULL email
 // (services/ses-complaint.ts). Falling back to the row id counts each of those
-// as exactly one complaint, instead of collapsing every such report on a
-// message into one or, as before, charging every listed address.
+// as exactly one REPORT. How many recipients a report stands for is the next
+// constant's job.
 export const TX_BAD_ADDRESS_COUNT_SQL = sql<number>`count(distinct (${emailEvents.transactionalEmailId} || ':' || coalesce(${emailEvents.email}, ${emailEvents.id})))`;
+
+// How many RECIPIENTS the same rows stand for. Identical to the count above for
+// every row that names an address. It differs for an ambiguous complaint (the
+// NULL email row): that one report names several recipients of one message, and
+// SES charges the shared sending account for every recipient it names. On
+// 2026-12-20 a workspace packed up to 47 addresses into each API message; five
+// reports named 182 recipients, SES counted 182 complaints and paused the
+// whole platform, while Day3 counted 5 and never reached its own pause line.
+// The reputation math has to use SES's number or it cannot pause ahead of SES.
+//
+// The names are counted textually out of the stored notification, for the same
+// reason HARD_BOUNCE_ONLY_SQL matches text: payload_json is raw SNS text and a
+// jsonb cast would throw on an unparseable row. `"emailAddress"` is a key of
+// complainedRecipients only, and cannot occur inside a JSON string value, where
+// the quotes would be escaped. Bounded by the message's own recipient count and
+// floored at one, so a malformed payload still reads as one complaint.
+//
+// Needs transactional_emails joined, as every caller already does.
+export const TX_BAD_RECIPIENT_COUNT_SQL = sql<number>`coalesce(sum(case when ${emailEvents.email} is not null then 1 else least(jsonb_array_length(${transactionalEmails.to}), greatest(1, (length(${emailEvents.payloadJson}) - length(replace(${emailEvents.payloadJson}, '"emailAddress"', ''))) / 14)) end), 0)`;
 
 // Bounce events are recorded for soft bounces too (the SES webhook records
 // first and gates only the status flip on Permanent/Undetermined), so the
@@ -254,6 +288,7 @@ export async function computeAccountHealth(db: Db, accountId: string): Promise<A
     .select({
       eventType: emailEvents.eventType,
       count: TX_BAD_ADDRESS_COUNT_SQL.as("count"),
+      recipients: TX_BAD_RECIPIENT_COUNT_SQL.as("recipients"),
     })
     .from(emailEvents)
     .innerJoin(transactionalEmails, eq(emailEvents.transactionalEmailId, transactionalEmails.id))
@@ -321,9 +356,16 @@ export async function computeAccountHealth(db: Db, accountId: string): Promise<A
   }
   const api = perSource.get("api")!;
   api.attempted = Number(txAttemptedRow?.count ?? 0);
+  // A ledger complaint is one report naming one recipient. Only an API
+  // complaint can name several, so the report count starts from the ledger
+  // totals and adds the API's event rows (one row per report).
+  let complaintReports = [...perSource.values()].reduce((n, s) => n + s.complained, 0);
   for (const r of txEventRows) {
     if (r.eventType === "bounce") api.bounced = Number(r.count);
-    if (r.eventType === "complaint") api.complained = Number(r.count);
+    if (r.eventType === "complaint") {
+      api.complained = Number(r.recipients);
+      complaintReports += Number(r.count);
+    }
   }
 
   const bySource = [...perSource.values()];
@@ -343,7 +385,9 @@ export async function computeAccountHealth(db: Db, accountId: string): Promise<A
     // there is enough of it to believe the rate.
     const bounceWarning = bounceRate >= BOUNCE_RATE_WARNING && bounced >= MIN_BOUNCED_FOR_WARNING;
     const complaintWarning =
-      complaintRate >= COMPLAINT_RATE_WARNING && complained >= MIN_COMPLAINED_FOR_WARNING;
+      complaintRate >= COMPLAINT_RATE_WARNING &&
+      complained >= MIN_COMPLAINED_FOR_WARNING &&
+      complaintReports >= MIN_COMPLAINT_REPORTS_FOR_WARNING;
     const spamRejectWarning =
       spamRejectRate >= SPAM_REJECT_RATE_WARNING && spamRejected >= MIN_SPAM_REJECTED_FOR_WARNING;
     const days = `${HEALTH_WINDOW_DAYS} days`;
@@ -359,7 +403,11 @@ export async function computeAccountHealth(db: Db, accountId: string): Promise<A
     } else if (bounceRate >= BOUNCE_RATE_PAUSE && bounced >= MIN_BOUNCED_FOR_PAUSE) {
       status = "paused";
       reason = `Bounce rate ${pct(bounceRate)} exceeded ${pct(BOUNCE_RATE_PAUSE, 0)} (${bounced} bounced of ${attempted} sent in ${days})`;
-    } else if (complaintRate >= COMPLAINT_RATE_PAUSE && complained >= MIN_COMPLAINED_FOR_PAUSE) {
+    } else if (
+      complaintRate >= COMPLAINT_RATE_PAUSE &&
+      complained >= MIN_COMPLAINED_FOR_PAUSE &&
+      complaintReports >= MIN_COMPLAINT_REPORTS_FOR_PAUSE
+    ) {
       status = "paused";
       reason = `Complaint rate ${pct(complaintRate, 3)} exceeded ${pct(COMPLAINT_RATE_PAUSE, 1)} (${complained} complaints of ${attempted} sent in ${days})`;
     } else if (
@@ -380,6 +428,7 @@ export async function computeAccountHealth(db: Db, accountId: string): Promise<A
     attempted,
     bounced,
     complained,
+    complaintReports,
     spamRejected,
     bounceRate,
     complaintRate,
@@ -652,7 +701,8 @@ export function accountWarningNotification(health: AccountHealth) {
   }
   if (
     health.complaintRate >= COMPLAINT_RATE_WARNING &&
-    health.complained >= MIN_COMPLAINED_FOR_WARNING
+    health.complained >= MIN_COMPLAINED_FOR_WARNING &&
+    health.complaintReports >= MIN_COMPLAINT_REPORTS_FOR_WARNING
   ) {
     parts.push(
       `${health.complained} of the ${health.attempted} recipients you mailed in the last ${days} marked it as spam (${pct(health.complaintRate, 2)}).`,
