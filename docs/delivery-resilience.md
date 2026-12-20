@@ -1,6 +1,6 @@
 # Delivery resilience: what happens when something dies
 
-Last verified: 2026-11-28.
+Last verified: 2026-12-20.
 
 Day3 sends mail from one long-running worker (`worker/index.ts`) that drains a
 BullMQ queue in Redis and runs a 15-minute cron sweep. Postgres is the only
@@ -126,6 +126,15 @@ few seconds. Nothing is failed.
   See "The daily ceiling is metered" below.
 - **Account suspended / configuration set missing:** campaign paused
   (`suspended` / `config`), ops paged, never auto-resumed.
+  A suspension is `SendingPausedException`, `AccountSuspendedException`, or a
+  `MessageRejected` whose text says "Sending paused for this account", which is
+  what AWS actually returned when it shut the account down on 2026-12-20
+  (`mapSesError`, `isAccountPausedMessage` in `src/email/ses.ts`). Every other
+  `MessageRejected` stays terminal. Transactional rows return to `queued` and
+  retry, but the sweep still gives up on a row 6 hours after it was created, and
+  a form confirmation is dead-lettered after its 8 attempts. Rows that pause
+  failed before it was classified are recovered with
+  `npm run emails:requeue-paused` (dry run by default).
 - **Identity not verified:** sending domain flipped to `failed`, campaign
   paused (`config`), customer notified.
 - **Ambiguous transport error** (timeout, 5xx after the request was written):

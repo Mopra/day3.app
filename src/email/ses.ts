@@ -158,6 +158,18 @@ export const E_ACCOUNT_SUSPENDED = "E_ACCOUNT_SUSPENDED";
 export const E_SENDING_MISCONFIGURED = "E_SENDING_MISCONFIGURED";
 export const E_SENDER_NOT_VERIFIED = "E_SENDER_NOT_VERIFIED";
 
+// The text SES puts on a send it refuses because the whole AWS account is
+// paused. Case and spacing are matched loosely because the wording is AWS's to
+// change, but "for this account" is required: a paused configuration set or
+// identity is a different problem and must not read as a platform suspension.
+// Exported for scripts/requeue-paused-transactional.ts, which finds the rows
+// this error failed before it was classified.
+export const ACCOUNT_PAUSED_MESSAGE = /sending\s+(is\s+)?paused\s+for\s+this\s+account/i;
+
+export function isAccountPausedMessage(message: string): boolean {
+  return ACCOUNT_PAUSED_MESSAGE.test(message);
+}
+
 // Maps SES SDK errors to the EmailProvider result contract the send-batch
 // handler understands. Duplicate-safety is the organizing principle: a status
 // that lets a recipient be retried (rate_limited, transient) is only returned
@@ -210,6 +222,18 @@ export function mapSesError(err: unknown): SendEmailResult {
     case "MailFromDomainNotVerifiedException":
       return { provider: "ses", status: "failed", error: `${E_SENDER_NOT_VERIFIED}: ${message}` };
     case "MessageRejected":
+      // An account-level pause does not always arrive under its own exception
+      // name. On 2026-12-20 AWS shut our account down (GetAccount
+      // EnforcementStatus SHUTDOWN) and every SendEmail came back as a 400
+      // MessageRejected saying "Sending paused for this account. For more
+      // information, please check the inbox of the email address associated
+      // with your AWS account." SES refused the request before sending, so it
+      // is the same provably-unsent suspension as SendingPausedException and
+      // must hold mail instead of failing it for good. Matched on the account
+      // wording only: every other MessageRejected stays terminal below.
+      if (isAccountPausedMessage(message)) {
+        return { provider: "ses", status: "rate_limited", error: `${E_ACCOUNT_SUSPENDED}: ${message}` };
+      }
       if (lower.includes("suppress")) {
         return { provider: "ses", status: "suppressed", error: name };
       }
