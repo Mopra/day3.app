@@ -3,10 +3,13 @@ import { apiRoute } from "@/api/v1/route";
 import { ApiError, apiJson } from "@/api/v1/errors";
 import { serializeEmail } from "@/api/v1/serialize";
 import { emailEvents, transactionalEmails } from "@/db/schema";
+import { listEmailRecipients } from "@/services/transactional-recipient-queries";
+import { publicRecipients } from "@/services/transactional-status";
 
-// GET /api/v1/emails/{id} — one transactional email with its delivery events
-// (sent → delivered / bounced / complained, fed by the provider webhook). This
-// is the status poll a caller uses after POST /v1/emails.
+// GET /api/v1/emails/{id}: one transactional email with its delivery events
+// (sent, then delivered / bounced / complained, fed by the provider webhook)
+// and the outcome per recipient. This is the status poll a caller uses after
+// POST /v1/emails.
 export const GET = apiRoute<{ params: Promise<{ emailId: string }> }>(
   async (_req, { db, account }, { params }) => {
     const { emailId } = await params;
@@ -20,7 +23,11 @@ export const GET = apiRoute<{ params: Promise<{ emailId: string }> }>(
     if (!email) throw new ApiError(404, "not_found", "No such email");
 
     const events = await db
-      .select({ eventType: emailEvents.eventType, createdAt: emailEvents.createdAt })
+      .select({
+        eventType: emailEvents.eventType,
+        email: emailEvents.email,
+        createdAt: emailEvents.createdAt,
+      })
       .from(emailEvents)
       .where(
         and(
@@ -29,8 +36,10 @@ export const GET = apiRoute<{ params: Promise<{ emailId: string }> }>(
         ),
       )
       .orderBy(asc(emailEvents.createdAt), asc(emailEvents.id))
-      .limit(50);
+      // Up to 10 recipients, each with a handful of events of its own.
+      .limit(100);
 
-    return apiJson(serializeEmail(email, events));
+    const recipients = await listEmailRecipients(db, account.id, email.id);
+    return apiJson(serializeEmail(email, events, publicRecipients(email, recipients)));
   },
 );

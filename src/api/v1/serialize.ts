@@ -13,6 +13,7 @@ import type {
 } from "../../db/schema";
 import type { EnrollResult } from "../../lib/automation-types";
 import { safeParseSegmentFilter, type SegmentFilter } from "../../lib/segment-filter";
+import type { PublicRecipient } from "../../services/transactional-status";
 
 // Row → public v1 shape. The public API is snake_case and never leaks raw
 // Drizzle rows: every response field below is a deliberate contract. Clients
@@ -142,9 +143,15 @@ export function publicEmailStatus(status: TransactionalEmail["status"]): string 
   return status === "sending" ? "queued" : status;
 }
 
+// `detail` is what GET /v1/emails/{id} adds: the event timeline and the
+// per-recipient list. Each recipient is its own provider message, so each has
+// its own outcome; `recipients` is null only for an email sent before that,
+// where one address cannot be told apart from the rest
+// (services/transactional-status.ts).
 export function serializeEmail(
   e: TransactionalEmail,
-  events?: Array<{ eventType: string; createdAt: string }>,
+  events?: Array<{ eventType: string; email?: string | null; createdAt: string }>,
+  recipients?: PublicRecipient[] | null,
 ): Record<string, unknown> {
   return {
     id: e.id,
@@ -163,8 +170,15 @@ export function serializeEmail(
     delivered_at: toIso(e.deliveredAt),
     bounced_at: toIso(e.bouncedAt),
     complained_at: toIso(e.complainedAt),
+    ...(recipients !== undefined ? { recipients } : {}),
     ...(events
-      ? { events: events.map((ev) => ({ type: ev.eventType, created_at: toIso(ev.createdAt) })) }
+      ? {
+          events: events.map((ev) => ({
+            type: ev.eventType,
+            email: ev.email ?? null,
+            created_at: toIso(ev.createdAt),
+          })),
+        }
       : {}),
   };
 }

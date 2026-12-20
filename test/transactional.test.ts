@@ -21,7 +21,6 @@ import {
   computeAccountHealth,
   enforceAccountHealth,
 } from "../src/services/health";
-import { releaseReservation } from "../src/services/quota";
 import { utcDayKey } from "../src/services/send-ramp";
 import { FakeQueue, RecordingProvider, seedAccount, seedDomain, testDb } from "./helpers";
 
@@ -212,8 +211,9 @@ describe("POST /v1/emails — accept path", () => {
       { emailId: email.id, accountId: account.id },
       { db: currentDb, emailProvider: provider },
     );
-    // One message at the provider, ten sends in the reputation window.
-    expect(provider.sent).toHaveLength(1);
+    // Ten messages at the provider, one per recipient, and ten sends in the
+    // reputation window.
+    expect(provider.sent).toHaveLength(10);
     expect((await computeAccountHealth(currentDb, account.id)).attempted).toBe(10);
     expect(await usage(account.id)).toBe(10);
   });
@@ -614,8 +614,8 @@ describe("send_transactional handler", () => {
 
     await sendTransactionalEmail({ emailId: id, accountId: account.id }, { db: currentDb, emailProvider: provider });
 
-    expect(provider.sent).toHaveLength(1);
-    expect(provider.sent[0].toEmail).toEqual(["a@example.com", "b@example.com"]);
+    // One provider message per recipient, each addressed to that one alone.
+    expect(provider.sent.map((m) => m.toEmail)).toEqual(["a@example.com", "b@example.com"]);
     expect(provider.sent[0].fromEmail).toBe("notify@updates.test.co");
 
     const row = (await currentDb.query.transactionalEmails.findFirst({
@@ -630,7 +630,9 @@ describe("send_transactional handler", () => {
       .select()
       .from(emailEvents)
       .where(eq(emailEvents.transactionalEmailId, id));
-    expect(events.map((e) => e.eventType)).toEqual(["sent"]);
+    expect(events.map((e) => e.eventType)).toEqual(["sent", "sent"]);
+    expect(events.map((e) => e.email).sort()).toEqual(["a@example.com", "b@example.com"]);
+    expect(new Set(events.map((e) => e.providerMessageId)).size).toBe(2);
   });
 
   it("is idempotent: a redelivered job for a sent email never re-sends", async () => {
@@ -725,15 +727,15 @@ describe("send_transactional handler", () => {
       .where(eq(accounts.id, account.id));
 
     // A provider whose send() stalls long enough for the stuck-lock sweep to
-    // fire: the sweep flips the row to failed and releases the reservation
+    // fire: the real sweep fails the recipient in flight and releases its unit
     // while the worker is still inside the provider call.
     const provider: EmailProvider = {
       send: async () => {
         await currentDb
           .update(transactionalEmails)
-          .set({ status: "failed", error: "send attempt did not complete (stuck lock)" })
+          .set({ lockedAt: new Date(Date.now() - 20 * 60 * 1000).toISOString() })
           .where(eq(transactionalEmails.id, id));
-        await releaseReservation(currentDb, account.id, 1);
+        await sweepTransactionalEmails(currentDb, new FakeQueue(), new Date());
         return { provider: "mock", status: "failed", error: "SomeError: rejected" };
       },
     };

@@ -10,11 +10,14 @@ import {
   transactionalEmails,
   type CampaignRecipient,
   type TransactionalEmail,
+  type TransactionalEmailRecipient,
 } from "@/db/schema";
 import { newId, nowIso } from "@/lib/ids";
 import { addSuppression } from "@/services/suppression";
 import { ambiguousComplaintEventId, attributeComplaint } from "@/services/ses-complaint";
 import { enforceAccountHealth, enforceCampaignHealth } from "@/services/health";
+import { findRecipientByProviderMessageId } from "@/services/transactional-recipient-queries";
+import { applyRecipientEvent, settleEmail } from "@/services/transactional-recipients";
 import { emitWebhookEvent } from "@/services/webhook-events";
 import { logger } from "@/lib/logger";
 
@@ -126,12 +129,20 @@ export async function POST(req: NextRequest) {
 
   const db = getDb();
   // providerMessageId is the SES MessageId we stored at send time. A message is
-  // either a campaign send (campaign_recipients) or a transactional API send
-  // (transactional_emails) — check the campaign ledger first (higher volume).
+  // a campaign send (campaign_recipients), one recipient of a transactional API
+  // send (transactional_email_recipients), or a transactional send from before
+  // each recipient had its own message (transactional_emails). Checked in that
+  // order: the campaign ledger is the highest volume, and the recipient table
+  // must come before the old path because a new email also keeps its first
+  // recipient's message id on the email row as a pointer.
   const recipient = await db.query.campaignRecipients.findFirst({
     where: eq(campaignRecipients.providerMessageId, messageId),
   });
   if (!recipient) {
+    const txRecipient = await findRecipientByProviderMessageId(db, messageId);
+    if (txRecipient) {
+      return handleRecipientEvent(db, txRecipient, eventType, messageId, payload.Message, event);
+    }
     const txEmail = await db.query.transactionalEmails.findFirst({
       where: eq(transactionalEmails.providerMessageId, messageId),
     });
@@ -233,11 +244,144 @@ export async function POST(req: NextRequest) {
   return new Response("OK", { status: 200 });
 }
 
-// Delivery lifecycle for a transactional (API) email. Mirrors the campaign
-// path: record the event (dedupe-safe), advance the status, suppress hard
-// failures, recompute account health.
+// Delivery lifecycle for one recipient of a transactional (API) email, the
+// path all mail sent since per-recipient delivery takes. The message has
+// exactly one recipient, so nothing here is ambiguous: one notification is one
+// address, one event row, and for a hard bounce or a complaint one suppression
+// and one count against the account. A spam report cannot name anyone else,
+// because nobody else was on the message.
 //
-// One transactional message can carry up to 50 To addresses, and SES emits ONE
+// The address comes from OUR row, never from the notification: the message id
+// already identifies the recipient, and the payload's address list is not
+// needed to tell who this is about.
+//
+// Order matters the same way it does below: the event row is written first, and
+// the reputation judgment is not in the same transaction (see judgeAccount).
+async function handleRecipientEvent(
+  db: Db,
+  recipient: TransactionalEmailRecipient,
+  eventType: string,
+  messageId: string,
+  rawMessage: string,
+  event: Rec,
+): Promise<Response> {
+  const kind =
+    eventType === "delivery" || eventType === "bounce" || eventType === "complaint"
+      ? eventType
+      : null;
+  if (!kind) return new Response("OK", { status: 200 });
+
+  const email = await db.query.transactionalEmails.findFirst({
+    where: and(
+      eq(transactionalEmails.id, recipient.emailId),
+      eq(transactionalEmails.accountId, recipient.accountId),
+    ),
+  });
+  if (!email) return new Response("OK", { status: 200 });
+
+  const now = nowIso();
+  const { accountId, address } = recipient;
+
+  // Null on a redelivery (the unique index makes the insert a no-op), which is
+  // what keeps the outbound webhook exactly-once.
+  const inserted = await db
+    .insert(emailEvents)
+    .values({
+      id: newId("evt"),
+      accountId,
+      transactionalEmailId: email.id,
+      eventType: kind,
+      email: address,
+      provider: "ses",
+      providerMessageId: messageId,
+      payloadJson: rawMessage,
+      createdAt: now,
+    })
+    .onConflictDoNothing()
+    .returning({ id: emailEvents.id });
+  const eventId = inserted[0]?.id ?? null;
+  const source = { kind: "transactional" as const, emailId: email.id, to: email.to, email: address };
+
+  if (kind === "delivery") {
+    await applyRecipientEvent(db, recipient, "delivered", now);
+    await settleEmail(db, accountId, email.id);
+    if (eventId) {
+      await emitWebhookEvent(db, {
+        type: "email.delivered",
+        accountId,
+        eventId,
+        source,
+        subject: email.subject,
+        providerMessageId: messageId,
+      });
+    }
+    return new Response("OK", { status: 200 });
+  }
+
+  if (kind === "bounce") {
+    const bounce = rec(event.bounce);
+    const bounceType = str(bounce.bounceType);
+    // Emitted for transient bounces too: the receiver gets bounce_type and
+    // decides.
+    if (eventId) {
+      await emitWebhookEvent(db, {
+        type: "email.bounced",
+        accountId,
+        eventId,
+        source,
+        subject: email.subject,
+        providerMessageId: messageId,
+        bounceType: bounceType ?? null,
+        bounceSubType: str(bounce.bounceSubType) ?? null,
+      });
+    }
+    if (bounceType === "Permanent" || bounceType === "Undetermined") {
+      // Suppression first and unconditionally: it is idempotent, so a
+      // redelivery is free.
+      await addSuppression(db, {
+        accountId,
+        email: address,
+        reason: "hard_bounce",
+        source: "ses-sns-webhook",
+      });
+      const moved = await applyRecipientEvent(db, recipient, "bounced", now);
+      await settleEmail(db, accountId, email.id);
+      await judgeAccount(db, accountId, !!eventId || moved);
+    }
+    return new Response("OK", { status: 200 });
+  }
+
+  // Complaint. One recipient on the message, so we know who it was.
+  if (eventId) {
+    await emitWebhookEvent(db, {
+      type: "email.complained",
+      accountId,
+      eventId,
+      source,
+      subject: email.subject,
+      providerMessageId: messageId,
+    });
+  }
+  await addSuppression(db, {
+    accountId,
+    email: address,
+    reason: "complaint",
+    source: "ses-sns-webhook",
+  });
+  const moved = await applyRecipientEvent(db, recipient, "complained", now);
+  await settleEmail(db, accountId, email.id);
+  await judgeAccount(db, accountId, !!eventId || moved);
+  return new Response("OK", { status: 200 });
+}
+
+// Delivery lifecycle for a transactional (API) email sent BEFORE each recipient
+// had its own message: one SES message whose To header listed every address.
+// Kept so the mail already in the database keeps reading correctly, and so a
+// late bounce or complaint on it is still weighed. No new mail takes this path.
+// Mirrors the campaign path: record the event (dedupe-safe), advance the
+// status, suppress hard failures, recompute account health.
+//
+// One such message can carry up to 50 To addresses, and SES emits ONE
 // notification PER affected recipient for deliveries and bounces, all sharing
 // the same mail.messageId. (Complaints are the exception: one notification can
 // name every recipient of the message without saying who complained. That case
