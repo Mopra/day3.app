@@ -183,6 +183,30 @@ function adminRoutes(): AdminRoute[] {
       }),
     },
     {
+      path: "approvals",
+      importPath: "../app/api/admin/approvals/route",
+      method: "GET",
+      build: async () => ({ url: "http://localhost/api/admin/approvals" }),
+    },
+    {
+      path: "accounts/[id]/approve-sending",
+      importPath: "../app/api/admin/accounts/[id]/approve-sending/route",
+      method: "POST",
+      build: async () => ({
+        url: `http://localhost/api/admin/accounts/${seeded.accountId}/approve-sending`,
+        params: { id: seeded.accountId },
+      }),
+    },
+    {
+      path: "accounts/[id]/decline-sending",
+      importPath: "../app/api/admin/accounts/[id]/decline-sending/route",
+      method: "POST",
+      build: async () => ({
+        url: `http://localhost/api/admin/accounts/${seeded.accountId}/decline-sending`,
+        params: { id: seeded.accountId },
+      }),
+    },
+    {
       path: "domains/[id]/override-verify",
       importPath: "../app/api/admin/domains/[id]/override-verify/route",
       method: "POST",
@@ -391,6 +415,56 @@ describe("admin route hardening", () => {
         where: eq(accounts.id, seeded.accountId),
       });
       expect(acc!.riskStatus).toBe("paused");
+    });
+
+    it("decline-sending and approve-sending change the approval state and log who did it", async () => {
+      // Seeded accounts start approved (test/helpers.ts), so decline first.
+      const decline = await callRoute(ROUTES.find((r) => r.path === "accounts/[id]/decline-sending")!);
+      expect(decline.status).toBe(200);
+      const declined = await currentDb.query.accounts.findFirst({
+        where: eq(accounts.id, seeded.accountId),
+      });
+      expect(declined!.sendingApprovalStatus).toBe("declined");
+
+      const approve = await callRoute(ROUTES.find((r) => r.path === "accounts/[id]/approve-sending")!);
+      expect(approve.status).toBe(200);
+      const approved = await currentDb.query.accounts.findFirst({
+        where: eq(accounts.id, seeded.accountId),
+      });
+      expect(approved!.sendingApprovalStatus).toBe("approved");
+
+      const rows = await currentDb
+        .select()
+        .from(jobLogs)
+        .where(eq(jobLogs.jobType, "admin_action"));
+      const actions = rows.map((r) => JSON.parse(r.payloadJson!) as { action: string; actorEmail: string });
+      expect(actions.map((a) => a.action).sort()).toEqual([
+        "account.approve_sending",
+        "account.decline_sending",
+      ]);
+      expect(actions.every((a) => a.actorEmail === "admin@day3.app")).toBe(true);
+      expect(rows.every((r) => r.entityId === seeded.accountId)).toBe(true);
+    });
+
+    it("the approvals queue lists an account that is waiting", async () => {
+      await currentDb
+        .update(accounts)
+        .set({
+          sendingApprovalStatus: "pending",
+          approvalUseCase: "A monthly newsletter for our customers.",
+          approvalContactSource: "Customers who opted in at checkout.",
+          approvalRequestedAt: nowIso(),
+        })
+        .where(eq(accounts.id, seeded.accountId));
+      const res = await callRoute(ROUTES.find((r) => r.path === "approvals")!);
+      expect(res.status).toBe(200);
+      const body = (await res.json()) as { approvals: { accountId: string; stage: string; useCase: string }[] };
+      expect(body.approvals).toHaveLength(1);
+      expect(body.approvals[0]).toMatchObject({
+        accountId: seeded.accountId,
+        stage: "in_review",
+        useCase: "A monthly newsletter for our customers.",
+      });
     });
 
     it("resume logs admin_action", async () => {
