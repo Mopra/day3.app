@@ -284,6 +284,9 @@ const ROUTE_HELP: { prefix: string; links: HelpLink[] }[] = [
     links: [REFERENCE.quickstart, REFERENCE.authentication, REFERENCE.mcp],
   },
   { prefix: "/settings", links: [GUIDE.gdpr, GUIDE.security] },
+  // The manual sending approval: what a reviewer looks for is how the list was
+  // built, so the opt-in guides are the useful reading while filling it in.
+  { prefix: "/approval", links: [GUIDE.optInVsOptOut, GUIDE.doubleOptIn, GUIDE.deliverability] },
 ];
 
 /** Shown on any route with no help of its own — never an empty popover. */

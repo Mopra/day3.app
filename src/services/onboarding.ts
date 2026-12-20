@@ -3,6 +3,7 @@ import type { Db } from "../db/client";
 import type { Account, OnboardingPath } from "../db/schema";
 import { audiences, campaigns, sendingDomains, subscribers } from "../db/schema";
 import { checkSendEligibility } from "./plans";
+import { approvalStage, type ApprovalStage } from "../lib/sending-approval";
 import { accountSandboxMode } from "./sandbox";
 import { findSharedDomain } from "./shared-domain";
 import { findTeamAudience, teamAudienceSize } from "./team-audience";
@@ -53,6 +54,9 @@ export type OnboardingState = {
   sandbox: boolean;
   // The first blocking reason, if any (null when canSend is true).
   sendBlockedReason: string | null;
+  // Where the account is with the manual sending approval every new workspace
+  // goes through before its first real send (lib/sending-approval.ts).
+  approvalStage: ApprovalStage;
 };
 
 export async function computeOnboardingState(db: Db, account: Account): Promise<OnboardingState> {
@@ -206,6 +210,7 @@ export async function computeOnboardingState(db: Db, account: Account): Promise<
     canSend: sendBlockedReason === null,
     sandbox,
     sendBlockedReason,
+    approvalStage: approvalStage(account),
   };
 }
 

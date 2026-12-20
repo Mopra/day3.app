@@ -5,6 +5,7 @@ import type { CampaignThemeInput } from "./theme";
 import type { FormField } from "./form-fields";
 import type { FormDesign } from "./form-design";
 import type { SegmentFilter } from "./segment-filter";
+import type { ApprovalStage } from "./sending-approval";
 
 export type { CampaignSection };
 export type { FormField };
@@ -71,6 +72,9 @@ export type OnboardingState = {
   canSend: boolean;
   sandbox: boolean;
   sendBlockedReason: string | null;
+  // Where the account is with the manual sending approval every new workspace
+  // goes through before its first real send (lib/sending-approval.ts).
+  approvalStage: ApprovalStage;
 };
 
 export type SendingDomain = {

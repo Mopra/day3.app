@@ -48,6 +48,13 @@ export function NextSteps({
           },
         ]
       : []),
+    // Early, like the checklist: a person answers it, usually within a day.
+    {
+      key: "approval",
+      href: "/approval",
+      label: "Tell me what you'll send",
+      hint: "I look at every new workspace before it can email people outside your team.",
+    },
     {
       key: "domain",
       href: "/sending",
@@ -92,6 +99,9 @@ export function NextSteps({
 
   const done: Record<string, boolean> = {
     "first-send": onboarding.hasSentCampaign,
+    // Done for the strip once the request is filed: while it is in review (or
+    // decided) there is nothing here for the user to press.
+    approval: onboarding.approvalStage !== "not_requested",
     domain: onboarding.hasVerifiedDomain,
     audience: onboarding.hasOwnSubscribers,
     address: onboarding.hasMailingAddress,
