@@ -3,6 +3,7 @@ import { and, eq, inArray } from "drizzle-orm";
 import SnsPayloadValidator from "sns-payload-validator";
 import { getDb, type Db } from "@/db/client";
 import {
+  accounts,
   campaignRecipients,
   emailEvents,
   subscribers,
@@ -254,8 +255,8 @@ export async function POST(req: NextRequest) {
 // new. It used to run only when the message's status flipped, so the second
 // bounce or complaint on a message never re-judged the account, and a workspace
 // packing dozens of recipients into each message was judged once per message
-// however many of its recipients went wrong. Redeliveries record nothing new
-// and skip it; the pause itself is a guarded normal→paused transition.
+// however many of its recipients went wrong. The pause itself is a guarded
+// normal→paused transition. See judgeAccount for what a redelivery does.
 async function handleTransactionalEvent(
   db: Db,
   email: TransactionalEmail,
@@ -370,9 +371,7 @@ async function handleTransactionalEvent(
         .returning({ id: transactionalEmails.id });
       // Once per notification that added a bounce, not once per message: the
       // bounce that crosses the pause line is rarely the message's first.
-      if (fresh.length > 0 || flipped.length > 0) {
-        await enforceAccountHealth(db, email.accountId);
-      }
+      await judgeAccount(db, email.accountId, fresh.length > 0 || flipped.length > 0);
     }
     return new Response("OK", { status: 200 });
   }
@@ -443,11 +442,37 @@ async function handleTransactionalEvent(
       )
       .returning({ id: transactionalEmails.id });
     // Every new report re-judges the account, not only a message's first one.
-    if (recordedNew || flipped.length > 0) await enforceAccountHealth(db, email.accountId);
+    await judgeAccount(db, email.accountId, recordedNew || flipped.length > 0);
     return new Response("OK", { status: 200 });
   }
 
   return new Response("OK", { status: 200 });
+}
+
+// Re-judges the account's reputation after a bounce or complaint notification.
+//
+// The event row is written BEFORE the judgment, and the two are not one
+// transaction. If the judgment throws (a dropped connection, a statement
+// timeout), this route answers 500 and SNS redelivers, but the redelivery finds
+// its event already recorded. Skipping the judgment whenever nothing new was
+// recorded would then lose it for good: the report that should have paused the
+// account is on the books and nobody ever weighed it.
+//
+// So a notification that recorded nothing new still judges, as long as the
+// account is `normal`. That is the only state in which a judgment can have been
+// lost, it is one indexed read on a rare path, and enforceAccountHealth is safe
+// to repeat: the pause is a guarded normal→paused transition and the warning
+// email is throttled. A failure here is deliberately NOT caught: the 500 is
+// what makes SNS deliver the notification again.
+async function judgeAccount(db: Db, accountId: string, recordedNew: boolean): Promise<void> {
+  if (!recordedNew) {
+    const account = await db.query.accounts.findFirst({
+      columns: { riskStatus: true },
+      where: eq(accounts.id, accountId),
+    });
+    if (account?.riskStatus !== "normal") return;
+  }
+  await enforceAccountHealth(db, accountId);
 }
 
 // The addresses an SES event payload names ({emailAddress} objects), intersected

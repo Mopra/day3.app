@@ -21,8 +21,8 @@ export const TRANSACTIONAL_SUPPRESSION_REASONS: SuppressionReason[] = [
 // also where reputation accounting breaks down: every address shares one SES
 // message id, so a spam report on the message names all of them and SES charges
 // the shared sending account for each. On 2026-12-20 a workspace sent 3,901
-// recipients as 97 messages of up to 47, and five reports became 182
-// complaints. A small ceiling bounds what one report can cost.
+// recipients as 97 messages of up to 47, and five reports named 188
+// recipients (AWS showed 182 complaints at the time). A small ceiling bounds what one report can cost.
 export const MAX_TRANSACTIONAL_RECIPIENTS = 10;
 
 // The 400 a caller gets for too many `to` addresses, or null when the count is

@@ -24,7 +24,8 @@ import { createHash } from "node:crypto";
 // more than one separate report before a complaint tier fires, which is what
 // keeps a single "report spam" click from pausing anyone. Counting an ambiguous
 // report as one complaint let a workspace hide its complaint rate by packing 47
-// recipients into each message: SES counted 182, Day3 counted 5.
+// recipients into each message: five reports named 188 recipients (AWS showed
+// 182 at the time), and Day3 counted 5.
 export type ComplaintAttribution =
   | { kind: "single"; address: string }
   | { kind: "ambiguous"; addresses: string[] };

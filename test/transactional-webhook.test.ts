@@ -8,7 +8,8 @@ import {
   transactionalEmails,
 } from "../src/db/schema";
 import { newId, nowIso } from "../src/lib/ids";
-import { computeAccountHealth } from "../src/services/health";
+import { accountWarningNotification, computeAccountHealth } from "../src/services/health";
+import { accountReputation } from "../src/services/metrics";
 import { ambiguousComplaintEventId, attributeComplaint } from "../src/services/ses-complaint";
 import { seedAccount, seedDomain, testDb } from "./helpers";
 
@@ -28,6 +29,23 @@ vi.mock("sns-payload-validator", () => ({
     }
   },
 }));
+
+// Lets one test make the reputation judgment fail once, the way a dropped
+// connection would, after the event row is already written.
+const judgment = vi.hoisted(() => ({ failNext: false }));
+vi.mock("../src/services/health", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../src/services/health")>();
+  return {
+    ...actual,
+    enforceAccountHealth: async (...args: Parameters<typeof actual.enforceAccountHealth>) => {
+      if (judgment.failNext) {
+        judgment.failNext = false;
+        throw new Error("connection dropped mid-judgment");
+      }
+      return actual.enforceAccountHealth(...args);
+    },
+  };
+});
 
 const { POST } = await import("../app/api/webhooks/ses/route");
 
@@ -71,6 +89,7 @@ async function seedSentEmail(db: Db, to: string[]) {
 
 beforeEach(async () => {
   currentDb = await testDb();
+  judgment.failNext = false;
 });
 
 describe("SES webhook — transactional emails", () => {
@@ -374,9 +393,10 @@ describe("SES webhook — transactional emails", () => {
 });
 
 // 2026-12-20: a workspace sent 3,901 recipients through POST /v1/emails as 97
-// messages of up to 47 addresses. Five spam reports named 182 recipients. SES
-// counted 182 complaints and paused the whole platform; Day3 counted 5 (0.13%)
-// and never reached its own pause line.
+// messages of up to 47 addresses. Five spam reports named 188 recipients
+// (four naming 46, 47, 47 and 47, plus one single complaint; AWS showed 182 at
+// the time). SES paused the whole platform; Day3 counted 5 (0.13%) and never
+// reached its own pause line.
 describe("SES webhook: reputation is judged per recipient, on every notification", () => {
   const riskStatus = async (accountId: string) =>
     (await currentDb.query.accounts.findFirst({ where: eq(accounts.id, accountId) }))!.riskStatus;
@@ -422,21 +442,48 @@ describe("SES webhook: reputation is judged per recipient, on every notification
     expect(health.attempted).toBe(940);
     expect(health.complained).toBe(47);
     expect(health.status).toBe("normal");
+    // The Metrics bar is the same verdict, not the rate on its own: 5% from
+    // one report is over the pause rate and still not a red bar.
+    expect(health.complaintTier).toBe("normal");
+    let rep = await accountReputation(currentDb, account.id);
+    expect(rep.complaintRate).toBeGreaterThan(rep.thresholds.complaintPause);
+    expect(rep.complained).toBeGreaterThanOrEqual(rep.thresholds.minComplained);
+    expect(rep.complaintReports).toBe(1);
+    expect(rep.status).toBe("normal");
+    expect(rep.complaintTier).toBe("normal");
+    expect(rep.thresholds.minComplaintReportsWarn).toBe(2);
+    expect(rep.thresholds.minComplaintReports).toBe(3);
 
     // Two reports warn, three pause. Counted one per report this would be
     // 3 of 940 (0.32%) under the five-complaint floor, and nothing would fire.
     await report(1);
     health = await computeAccountHealth(currentDb, account.id);
     expect(health.status).toBe("warning");
+    expect(health.complaintTier).toBe("warning");
+    expect(health.bounceTier).toBe("normal");
     expect(await riskStatus(account.id)).toBe("normal");
+
+    // The warning email says what happened: two reports covering 94
+    // recipients. It must not claim 94 people marked the mail as spam.
+    const warning = accountWarningNotification(health).body;
+    expect(warning).toContain("2 spam reports came in for the 940 emails");
+    expect(warning).toContain("Together they cover 94 recipients (10.00%)");
+    expect(warning).not.toMatch(/94 of the 940 recipients/);
+    // When every report named one recipient, the plain sentence is true.
+    expect(accountWarningNotification({ ...health, complaintReports: 94 }).body).toContain(
+      "94 of the 940 recipients you mailed in the last",
+    );
 
     await report(2);
     expect(await riskStatus(account.id)).toBe("paused");
+    rep = await accountReputation(currentDb, account.id);
+    expect(rep.complaintTier).toBe("paused");
+    expect(rep.bounceTier).toBe("normal");
     const after = (await currentDb.query.accounts.findFirst({
       where: eq(accounts.id, account.id),
     }))!;
     expect(after.sendingEnabled).toBe(false);
-    expect(after.pausedReason).toMatch(/141 complaints of 940 sent/);
+    expect(after.pausedReason).toMatch(/3 spam reports naming 141 recipients, of 940 sent/);
 
     // Nobody was suppressed: no report could say who complained.
     const suppressed = await currentDb
@@ -444,6 +491,56 @@ describe("SES webhook: reputation is judged per recipient, on every notification
       .from(suppressionEntries)
       .where(eq(suppressionEntries.accountId, account.id));
     expect(suppressed).toHaveLength(0);
+  });
+
+  it("a judgment that fails is made on the redelivery, so the pause is not lost", async () => {
+    const account = await seedAccount(currentDb);
+    await seedDomain(currentDb, account.id);
+    const messages = await seedMessages(currentDb, account.id, Array(20).fill(47), "r");
+    const report = (n: number) =>
+      post({
+        eventType: "Complaint",
+        mail: { messageId: messages[n].providerMessageId, destination: messages[n].to },
+        complaint: {
+          feedbackId: `fb-${n}`,
+          complainedRecipients: messages[n].to.map((emailAddress) => ({ emailAddress })),
+        },
+      });
+    await report(0);
+    await report(1);
+
+    // The third report is the one that pauses. Its event row is written, then
+    // the judgment throws: the route fails, which is what makes SNS redeliver.
+    judgment.failNext = true;
+    await expect(report(2)).rejects.toThrow(/connection dropped/);
+    expect((await computeAccountHealth(currentDb, account.id)).complaintReports).toBe(3);
+    expect(await riskStatus(account.id)).toBe("normal");
+
+    // The redelivery records nothing new. It must still judge.
+    expect((await report(2)).status).toBe(200);
+    expect(await riskStatus(account.id)).toBe("paused");
+    expect((await computeAccountHealth(currentDb, account.id)).complaintReports).toBe(3);
+  });
+
+  it("a bounce judgment that fails is made on the redelivery too", async () => {
+    const account = await seedAccount(currentDb);
+    await seedDomain(currentDb, account.id);
+    const [message] = await seedMessages(currentDb, account.id, [60], "f");
+    await seedMessages(currentDb, account.id, Array(50).fill(10), "g");
+    const bounce = (address: string) =>
+      post({
+        eventType: "Bounce",
+        mail: { messageId: message.providerMessageId, destination: [address] },
+        bounce: { bounceType: "Permanent", bouncedRecipients: [{ emailAddress: address }] },
+      });
+    for (const address of message.to.slice(0, 49)) await bounce(address);
+
+    judgment.failNext = true;
+    await expect(bounce(message.to[49])).rejects.toThrow(/connection dropped/);
+    expect(await riskStatus(account.id)).toBe("normal");
+
+    expect((await bounce(message.to[49])).status).toBe(200);
+    expect(await riskStatus(account.id)).toBe("paused");
   });
 
   it("a complaint from a later recipient of an already-complained message still pauses", async () => {

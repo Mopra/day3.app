@@ -671,6 +671,57 @@ describe("new-account send ramp", () => {
     expect(reason.limitedBy).toBe("plan");
     expect(reason.message).toBeNull();
   });
+
+  it("names the ramp only when the plan could have covered the request", async () => {
+    // Day one, 245 sent: the ramp (250) has 5 left and the plan has 55.
+    const account = await seedAccount(db, {
+      rampLiftedAt: null,
+      createdAt: nowMinus(0),
+      monthlyEmailLimit: 300,
+    });
+    expect(await reserveQuota(db, account.id, 245)).toBe(245);
+
+    const reason = await quotaBlockReason(db, account.id, new Date(), 10);
+    expect(reason.limitedBy).toBe("ramp");
+    expect(reason.message).toMatch(/250-email ceiling/);
+  });
+
+  it("says the plan ran out when it did, even if the ramp is short as well", async () => {
+    // Day one, 245 sent: the ramp has 5 left, but the plan only has 3. Telling
+    // this customer to wait for midnight UTC would be wrong: they would wait
+    // and still be refused.
+    const account = await seedAccount(db, {
+      rampLiftedAt: null,
+      createdAt: nowMinus(0),
+      monthlyEmailLimit: 248,
+    });
+    expect(await reserveQuota(db, account.id, 245)).toBe(245);
+
+    const reason = await quotaBlockReason(db, account.id, new Date(), 10);
+    expect(reason.limitedBy).toBe("plan");
+    expect(reason.message).toBeNull();
+  });
+
+  it("weighs a sandbox account against the sandbox allowance, not its zero plan limit", async () => {
+    const today = new Date().toISOString().slice(0, 10);
+    const sandbox = {
+      plan: "free_org",
+      monthlyEmailLimit: 0,
+      rampLiftedAt: null,
+      createdAt: nowMinus(0),
+      dailySentCount: 245,
+      dailySentDate: today,
+    };
+    // Allowance left (10 of 100 used), ramp short: the ramp is what bit.
+    const roomy = await seedAccount(db, { ...sandbox, monthlyEmailSentCount: 10 });
+    expect((await quotaBlockReason(db, roomy.id, new Date(), 10)).limitedBy).toBe("ramp");
+
+    // Allowance spent (95 of 100 used): that is the answer, whatever the ramp says.
+    const spent = await seedAccount(db, { ...sandbox, monthlyEmailSentCount: 95 });
+    const reason = await quotaBlockReason(db, spent.id, new Date(), 10);
+    expect(reason.limitedBy).toBe("plan");
+    expect(reason.message).toBeNull();
+  });
 });
 
 // seedAccount sets createdAt itself, so ramp tests need an explicit timestamp.

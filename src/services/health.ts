@@ -148,6 +148,13 @@ export type AccountHealth = {
   // rate. Feeds the escalation rule; shown on the Metrics page.
   flaggedCampaigns: number;
   status: "normal" | "warning" | "paused";
+  // Which tier each rate reached ON ITS OWN, by the same checks that set
+  // `status` (rate, count floor and, for complaints, the separate-report
+  // floor). The Metrics page colours its two bars from these, so a bar can
+  // never say "bad" while the status says normal. Anything that wants to know
+  // "is the complaint rate over the line" reads this, never re-derives it.
+  bounceTier: AccountHealth["status"];
+  complaintTier: AccountHealth["status"];
   reason?: string;
   // The same window, split by producer. Sums exactly to the totals above — it is
   // built from the same three queries, not a second pass, so the Metrics page
@@ -185,8 +192,9 @@ export const TX_BAD_ADDRESS_COUNT_SQL = sql<number>`count(distinct (${emailEvent
 // NULL email row): that one report names several recipients of one message, and
 // SES charges the shared sending account for every recipient it names. On
 // 2026-12-20 a workspace packed up to 47 addresses into each API message; five
-// reports named 182 recipients, SES counted 182 complaints and paused the
-// whole platform, while Day3 counted 5 and never reached its own pause line.
+// reports named 188 recipients (four naming 46, 47, 47 and 47, plus one single
+// complaint; AWS showed 182 at the time) and SES paused the whole platform,
+// while Day3 counted 5 and never reached its own pause line.
 // The reputation math has to use SES's number or it cannot pause ahead of SES.
 //
 // The names are counted textually out of the stored notification, for the same
@@ -227,6 +235,17 @@ export const SPAM_REJECTED_SQL = sql`(
 )`;
 
 export const pct = (rate: number, digits = 2): string => `${(rate * 100).toFixed(digits)}%`;
+
+// How the complaint count reads in a pause reason. `complained` is recipients
+// NAMED by spam reports, not people who complained: a report on a message with
+// several recipients names all of them and cannot say which one pressed the
+// button. When the two numbers differ, say both, so the text never claims more
+// people complained than did. When every report named one recipient they are
+// the same number and "N complaints" is simply true.
+function complaintCountText(complained: number, reports: number): string {
+  if (reports === complained) return `${complained} complaints`;
+  return `${reports} spam ${reports === 1 ? "report" : "reports"} naming ${complained} recipients,`;
+}
 
 export async function computeAccountHealth(db: Db, accountId: string): Promise<AccountHealth> {
   // Only count emails SENT within the trailing window. `sent_at` is set on the
@@ -379,6 +398,8 @@ export async function computeAccountHealth(db: Db, accountId: string): Promise<A
 
   let status: AccountHealth["status"] = "normal";
   let reason: string | undefined;
+  let bounceTier: AccountHealth["status"] = "normal";
+  let complaintTier: AccountHealth["status"] = "normal";
 
   if (attempted >= MIN_ATTEMPTED_FOR_ENFORCEMENT) {
     // Both halves, always: the rate says the proportion is bad, the count says
@@ -390,6 +411,13 @@ export async function computeAccountHealth(db: Db, accountId: string): Promise<A
       complaintReports >= MIN_COMPLAINT_REPORTS_FOR_WARNING;
     const spamRejectWarning =
       spamRejectRate >= SPAM_REJECT_RATE_WARNING && spamRejected >= MIN_SPAM_REJECTED_FOR_WARNING;
+    const bouncePause = bounceRate >= BOUNCE_RATE_PAUSE && bounced >= MIN_BOUNCED_FOR_PAUSE;
+    const complaintPause =
+      complaintRate >= COMPLAINT_RATE_PAUSE &&
+      complained >= MIN_COMPLAINED_FOR_PAUSE &&
+      complaintReports >= MIN_COMPLAINT_REPORTS_FOR_PAUSE;
+    bounceTier = bouncePause ? "paused" : bounceWarning ? "warning" : "normal";
+    complaintTier = complaintPause ? "paused" : complaintWarning ? "warning" : "normal";
     const days = `${HEALTH_WINDOW_DAYS} days`;
 
     // Checked FIRST, ahead of the bounce and complaint rules. When mailbox
@@ -400,16 +428,12 @@ export async function computeAccountHealth(db: Db, accountId: string): Promise<A
     if (spamRejectRate >= SPAM_REJECT_RATE_PAUSE && spamRejected >= MIN_SPAM_REJECTED_FOR_PAUSE) {
       status = "paused";
       reason = `Mailbox providers rejected ${pct(spamRejectRate)} of this workspace's mail as spam (${spamRejected} of ${attempted} sent in ${days})`;
-    } else if (bounceRate >= BOUNCE_RATE_PAUSE && bounced >= MIN_BOUNCED_FOR_PAUSE) {
+    } else if (bouncePause) {
       status = "paused";
       reason = `Bounce rate ${pct(bounceRate)} exceeded ${pct(BOUNCE_RATE_PAUSE, 0)} (${bounced} bounced of ${attempted} sent in ${days})`;
-    } else if (
-      complaintRate >= COMPLAINT_RATE_PAUSE &&
-      complained >= MIN_COMPLAINED_FOR_PAUSE &&
-      complaintReports >= MIN_COMPLAINT_REPORTS_FOR_PAUSE
-    ) {
+    } else if (complaintPause) {
       status = "paused";
-      reason = `Complaint rate ${pct(complaintRate, 3)} exceeded ${pct(COMPLAINT_RATE_PAUSE, 1)} (${complained} complaints of ${attempted} sent in ${days})`;
+      reason = `Complaint rate ${pct(complaintRate, 3)} exceeded ${pct(COMPLAINT_RATE_PAUSE, 1)} (${complaintCountText(complained, complaintReports)} of ${attempted} sent in ${days})`;
     } else if (
       flaggedCampaigns >= MIN_FLAGGED_CAMPAIGNS_FOR_PAUSE &&
       (bounceWarning || complaintWarning)
@@ -417,7 +441,7 @@ export async function computeAccountHealth(db: Db, accountId: string): Promise<A
       status = "paused";
       reason = bounceWarning
         ? `${flaggedCampaigns} campaigns were paused for bouncing in ${days} and the bounce rate is still ${pct(bounceRate)} (${bounced} bounced of ${attempted} sent)`
-        : `${flaggedCampaigns} campaigns were paused for spam complaints in ${days} and the complaint rate is still ${pct(complaintRate, 3)} (${complained} complaints of ${attempted} sent)`;
+        : `${flaggedCampaigns} campaigns were paused for spam complaints in ${days} and the complaint rate is still ${pct(complaintRate, 3)} (${complaintCountText(complained, complaintReports)} of ${attempted} sent)`;
     } else if (bounceWarning || complaintWarning || spamRejectWarning) {
       // Warn early, pause late.
       status = "warning";
@@ -435,6 +459,8 @@ export async function computeAccountHealth(db: Db, accountId: string): Promise<A
     spamRejectRate,
     flaggedCampaigns,
     status,
+    bounceTier,
+    complaintTier,
     reason,
     bySource,
   };
@@ -704,8 +730,13 @@ export function accountWarningNotification(health: AccountHealth) {
     health.complained >= MIN_COMPLAINED_FOR_WARNING &&
     health.complaintReports >= MIN_COMPLAINT_REPORTS_FOR_WARNING
   ) {
+    // `complained` is recipients named by reports. A report on an email sent
+    // to several people names all of them, so only claim "N people marked it
+    // as spam" when every report named exactly one.
     parts.push(
-      `${health.complained} of the ${health.attempted} recipients you mailed in the last ${days} marked it as spam (${pct(health.complaintRate, 2)}).`,
+      health.complaintReports === health.complained
+        ? `${health.complained} of the ${health.attempted} recipients you mailed in the last ${days} marked it as spam (${pct(health.complaintRate, 2)}).`
+        : `${health.complaintReports} spam reports came in for the ${health.attempted} emails your workspace sent in the last ${days}. Together they cover ${health.complained} recipients (${pct(health.complaintRate, 2)}), because a report on an email sent to several people counts against everyone it was sent to.`,
     );
   }
   if (

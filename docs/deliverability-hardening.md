@@ -326,9 +326,9 @@ The steps:
     3), so one click never warns or pauses.
   - Counting it as ONE complaint let a workspace hide its rate by packing
     recipients: on 2026-12-20 an account sent 3,901 recipients as 97 API
-    messages of up to 47, five reports named 182 recipients, SES counted 182
-    complaints and paused the whole platform, and Day3 counted 5 (0.13%) and
-    never paused. So the numerator is what SES charges:
+    messages of up to 47, five reports named 188 recipients (four naming 46, 47,
+    47 and 47, plus one single complaint; AWS showed 182 at the time), SES
+    paused the whole platform, and Day3 counted 5 (0.13%) and never paused. So the numerator is what SES charges:
     `TX_BAD_RECIPIENT_COUNT_SQL` counts the recipients a report names, read
     textually from the stored payload. `TX_BAD_ADDRESS_COUNT_SQL` still counts
     such a row once, and that is the report count.
@@ -343,6 +343,18 @@ The steps:
   new bounce or complaint**, not only when the message's status flips. The flip
   happens once per message, so the second bad recipient of a message used to
   change the numbers without anything looking at them.
+  The event row is written before the judgment, so a judgment that throws
+  would be lost on the SNS retry, which records nothing new. A notification
+  that records nothing new therefore still judges while the account's
+  `risk_status` is `normal` (`judgeAccount` in the webhook route). The failure
+  is not caught: the 500 is what makes SNS redeliver.
+- The Metrics page colours its bounce and complaint bars from
+  `bounceTier` / `complaintTier`, which `computeAccountHealth` sets with the
+  same checks that set `status` (rate, count floor, report floor). The view
+  never compares a rate to a threshold itself.
+- `quotaBlockReason` names the new-account ramp only when the plan (or the
+  sandbox allowance) still had room for the whole request. If the month is
+  spent, the caller is told that, even when the ramp was short too.
 - `scripts/review-reputation-pauses.ts` re-adjudicates existing pauses. It
   judges over the account's whole history, not the trailing window, because a
   paused account's window is empty by construction.

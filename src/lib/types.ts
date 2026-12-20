@@ -466,7 +466,16 @@ export type ReputationSummary = {
   complained: number;
   bounceRate: number;
   complaintRate: number;
+  // Separate spam reports behind `complained`. A report on an email sent to
+  // several people names all of them, so this can be far lower than
+  // `complained`, which counts the recipients named.
+  complaintReports: number;
   status: "normal" | "warning" | "paused";
+  // The tier each rate reached on its own, as computeAccountHealth judged it.
+  // The bars are coloured from these; the view never compares a rate to a
+  // threshold itself.
+  bounceTier: "normal" | "warning" | "paused";
+  complaintTier: "normal" | "warning" | "paused";
   reason: string | null;
   // Campaigns in the window that paused themselves for their own bounce or
   // complaint rate (services/health.ts, enforceCampaignHealth).
@@ -483,6 +492,10 @@ export type ReputationSummary = {
     complaintPause: number;
     minComplainedWarn: number;
     minComplained: number;
+    // Separate spam reports each complaint tier also needs, so one person's
+    // report on a multi-recipient email never warns or pauses on its own.
+    minComplaintReportsWarn: number;
+    minComplaintReports: number;
     flaggedCampaignsForPause: number;
   };
 };

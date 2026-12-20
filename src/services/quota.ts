@@ -2,6 +2,7 @@ import { eq, sql, type SQL } from "drizzle-orm";
 import type { Db } from "../db/client";
 import { accounts } from "../db/schema";
 import { nowIso } from "../lib/ids";
+import { effectiveMonthlyLimit } from "../lib/plans-catalog";
 import { RAMP_TIERS, rampDailyLimit, rampExhaustedMessage, utcDayKey } from "./send-ramp";
 
 // Monthly send-quota accounting, shared by the send-batch handler (reserve up
@@ -141,6 +142,12 @@ export async function releaseReservation(
  * several recipients is refused whole when the ramp has fewer left than it
  * needs, and its partial grant is released, so the day's count sits just UNDER
  * the ceiling when this runs. Without the amount that read as "the plan".
+ *
+ * The ramp is named only when it is the ceiling that actually bit: the plan
+ * (or the sandbox allowance, on a sandbox tier) must still have room for the
+ * whole request. A workspace that has spent its month is told so, even when
+ * the ramp would also have refused it, because waiting for midnight UTC would
+ * not help it and upgrading would.
  */
 export async function quotaBlockReason(
   db: Db,
@@ -153,7 +160,13 @@ export async function quotaBlockReason(
 
   const dailyLimit = rampDailyLimit(account, now);
   const spentToday = account.dailySentDate === utcDayKey(now) ? account.dailySentCount : 0;
-  if (dailyLimit !== null && spentToday + Math.max(1, amount) > dailyLimit) {
+  const needed = Math.max(1, amount);
+  const rampShort = dailyLimit !== null && spentToday + needed > dailyLimit;
+  // The same monthly ceiling reserveQuota was handed: the sandbox allowance on
+  // a sandbox tier, the plan's allowance otherwise.
+  const monthlyLimit = effectiveMonthlyLimit(account.plan, account.monthlyEmailLimit);
+  const planCovers = account.monthlyEmailSentCount + needed <= monthlyLimit;
+  if (dailyLimit !== null && rampShort && planCovers) {
     return { limitedBy: "ramp", message: rampExhaustedMessage(dailyLimit) };
   }
   return { limitedBy: "plan", message: null };

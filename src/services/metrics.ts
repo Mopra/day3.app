@@ -28,6 +28,8 @@ import {
   MIN_BOUNCED_FOR_PAUSE,
   MIN_BOUNCED_FOR_WARNING,
   MIN_COMPLAINED_FOR_PAUSE,
+  MIN_COMPLAINT_REPORTS_FOR_PAUSE,
+  MIN_COMPLAINT_REPORTS_FOR_WARNING,
   MIN_COMPLAINED_FOR_WARNING,
   MIN_FLAGGED_CAMPAIGNS_FOR_PAUSE,
   TX_BAD_RECIPIENT_COUNT_SQL,
@@ -336,7 +338,13 @@ export async function accountReputation(db: Db, accountId: string): Promise<Repu
     complained: health.complained,
     bounceRate: health.bounceRate,
     complaintRate: health.complaintRate,
+    complaintReports: health.complaintReports,
     status: health.status,
+    // The per-bar verdicts come from the health read, not from the view
+    // comparing rates to thresholds: the view once left out the report floor
+    // and showed a red complaint bar on an account whose status was normal.
+    bounceTier: health.bounceTier,
+    complaintTier: health.complaintTier,
     reason: health.reason ?? null,
     flaggedCampaigns: health.flaggedCampaigns,
     bySource: health.bySource,
@@ -350,6 +358,8 @@ export async function accountReputation(db: Db, accountId: string): Promise<Repu
       complaintPause: COMPLAINT_RATE_PAUSE,
       minComplainedWarn: MIN_COMPLAINED_FOR_WARNING,
       minComplained: MIN_COMPLAINED_FOR_PAUSE,
+      minComplaintReportsWarn: MIN_COMPLAINT_REPORTS_FOR_WARNING,
+      minComplaintReports: MIN_COMPLAINT_REPORTS_FOR_PAUSE,
       flaggedCampaignsForPause: MIN_FLAGGED_CAMPAIGNS_FOR_PAUSE,
     },
   };
