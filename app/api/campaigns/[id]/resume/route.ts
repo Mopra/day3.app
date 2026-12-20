@@ -24,7 +24,9 @@ export const POST = route<{ params: Promise<{ id: string }> }>(async (_req, { pa
   }
 
   const eligibility = checkSendEligibility(account);
-  if (!eligibility.allowed) throw new HttpError(403, eligibility.reason);
+  if (!eligibility.allowed) {
+    throw new HttpError(403, eligibility.reason, undefined, eligibility.code);
+  }
 
   await db
     .update(campaigns)

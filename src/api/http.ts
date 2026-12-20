@@ -5,12 +5,16 @@ import { logger, newCorrelationId } from "@/lib/logger";
 // Thrown anywhere inside a handler to produce a specific HTTP error; the `route`
 // wrapper turns it into a JSON response. Everything else becomes a 500.
 // `headers` lets a specific error attach response headers (e.g. Retry-After on a
-// 429 from the rate limiter).
+// 429 from the rate limiter). `code` is an optional machine-readable reason: the
+// session wrapper returns it beside the message, and the v1 wrapper uses it as
+// the public error code when it is one (see api/v1/route.ts), so a shared
+// service can name its refusal once for both front doors.
 export class HttpError extends Error {
   constructor(
     public status: number,
     message: string,
     public headers?: Record<string, string>,
+    public code?: string,
   ) {
     super(message);
     this.name = "HttpError";
@@ -35,7 +39,10 @@ export function route<C = unknown>(handler: RouteHandler<C>): RouteHandler<C> {
       return await handler(req, context);
     } catch (err) {
       if (err instanceof HttpError) {
-        return Response.json({ error: err.message }, { status: err.status, headers: err.headers });
+        return Response.json(
+          { error: err.message, ...(err.code ? { code: err.code } : {}) },
+          { status: err.status, headers: err.headers },
+        );
       }
       // Unhandled → 500. Report with stack + safe (redacted) context to the
       // error sink and log it; the requestId ties the response to the report.

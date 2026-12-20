@@ -39,6 +39,7 @@ import { footerAddress } from "../../services/footer-address";
 import { enforceAccountHealth } from "../../services/health";
 import { notifyCampaignPaused, notifyCampaignSent } from "../../services/notifications";
 import { quotaBlockReason, releaseReservation, reserveQuota } from "../../services/quota";
+import { approvalBlocksSend, sendingNotApprovedMessage } from "../../lib/sending-approval";
 import { SANDBOX_EXHAUSTED_MESSAGE, SANDBOX_MONTHLY_ALLOWANCE } from "../../services/sandbox";
 import { MAX_SEND_BATCH_SIZE, SEND_BATCH_SIZE, type JobQueue } from "../messages";
 
@@ -154,16 +155,25 @@ export async function sendCampaignBatch(
   // lapse). Sandbox campaigns come from free orgs whose sendingEnabled is false
   // by design, so they check risk/subscription only — the same rule the
   // transactional send handler applies to sandbox rows.
+  //
+  // The approval gate is re-checked here too (lib/sending-approval.ts): a
+  // campaign queued while the account was approved must stop if an operator
+  // has since declined it, and nothing queued for an unapproved account may
+  // reach a stranger whatever accepted it. Sandbox campaigns only reach the
+  // org's own members and never need approval.
+  const unapproved = approvalBlocksSend(account, { sandbox: campaign.sandbox });
   const eligible =
     account.subscriptionStatus === "active" &&
     account.riskStatus !== "paused" &&
-    (campaign.sandbox || account.sendingEnabled);
+    (campaign.sandbox || account.sendingEnabled) &&
+    !unapproved;
   if (!eligible) {
     await pauseAndNotify(
       db,
       campaign,
       "account",
-      account.pausedReason ?? "Account sending is disabled.",
+      account.pausedReason ??
+        (unapproved ? sendingNotApprovedMessage(account) : "Account sending is disabled."),
     );
     await logJob(db, {
       jobType: "send_campaign_batch",

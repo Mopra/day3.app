@@ -23,6 +23,11 @@ import { safeParseTheme } from "../lib/theme";
 import { signUnsubscribeToken, unsubscribeUrl } from "./unsubscribe";
 import { emailProviderFromEnv } from "../email/factory";
 import { requireUnsubscribeSecret } from "../lib/env";
+import {
+  SENDING_NOT_APPROVED_CODE,
+  canSendToStrangers,
+  sendingNotApprovedMessage,
+} from "../lib/sending-approval";
 
 // The three ways a campaign leaves the composer: a test send, a submit (which
 // enters the review→send pipeline immediately), and a schedule.
@@ -56,6 +61,24 @@ export async function sendCampaignTest(
   if (toEmails.length === 0) throw new HttpError(400, "Provide at least one recipient");
   if (toEmails.length > MAX_TEST_RECIPIENTS) {
     throw new HttpError(400, `A test send may reach at most ${MAX_TEST_RECIPIENTS} addresses`);
+  }
+
+  // A test send is the one place a caller names its own recipients, so for an
+  // account that has not been approved yet (lib/sending-approval.ts) it is the
+  // obvious way around the approval gate. Until a person has approved the
+  // account, a test may only reach the org's own members, on any plan and from
+  // any domain. That keeps "send myself a test" working while they wait.
+  if (!canSendToStrangers(account)) {
+    const members = await orgMemberEmails(db, account.id);
+    const outside = toEmails.filter((email) => !members.has(canonicalizeEmail(email)));
+    if (outside.length > 0) {
+      throw new HttpError(
+        403,
+        `Until this workspace is approved, test emails only go to people on your team. Not on your team: ${outside.join(", ")}. ${sendingNotApprovedMessage(account)}`,
+        undefined,
+        SENDING_NOT_APPROVED_CODE,
+      );
+    }
   }
 
   // Friendly pre-gates so a test fails with a clear message here, not as a raw
@@ -171,7 +194,9 @@ async function assertSendable(
   campaign: Campaign,
 ): Promise<{ sandbox: boolean }> {
   const eligibility = checkSendEligibility(account);
-  if (!eligibility.allowed) throw new HttpError(403, eligibility.reason);
+  if (!eligibility.allowed) {
+    throw new HttpError(403, eligibility.reason, undefined, eligibility.code);
+  }
 
   const contentError = campaignContentError(campaign);
   if (contentError) throw new HttpError(400, contentError);

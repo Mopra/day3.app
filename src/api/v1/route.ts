@@ -5,6 +5,7 @@ import { checkRateLimit } from "../../lib/rate-limit";
 import { HttpError } from "../http";
 import { requireApiKey, type ApiContext } from "./auth";
 import { ApiError, type ApiErrorCode } from "./errors";
+import { SENDING_APPROVAL_PATH } from "../../lib/sending-approval";
 
 // The v1 route wrapper: authenticates the bearer key, applies the per-account
 // rate limit, runs the handler, and turns every failure into the documented
@@ -33,6 +34,21 @@ function codeForStatus(status: number): ApiErrorCode {
     default:
       return "internal_error";
   }
+}
+
+// A shared service may name its own refusal (HttpError.code). Only codes on this
+// list are passed through: the public vocabulary is a contract, and an internal
+// code that happens to ride on an HttpError must not leak into it by accident.
+const PASS_THROUGH_CODES: ReadonlySet<string> = new Set<ApiErrorCode>(["sending_not_approved"]);
+
+function codeForHttpError(err: HttpError): ApiErrorCode {
+  return err.code && PASS_THROUGH_CODES.has(err.code)
+    ? (err.code as ApiErrorCode)
+    : codeForStatus(err.status);
+}
+
+function approvalUrl(): string {
+  return `${(process.env.APP_URL ?? "https://go.day3.app").replace(/\/$/, "")}${SENDING_APPROVAL_PATH}`;
 }
 
 function errorResponse(
@@ -75,7 +91,14 @@ export function apiRoute<P = unknown>(handler: V1Handler<P>): (req: NextRequest,
         return errorResponse(err.status, err.code, err.message, requestId, err.opts);
       }
       if (err instanceof HttpError) {
-        return errorResponse(err.status, codeForStatus(err.status), err.message, requestId, {
+        const code = codeForHttpError(err);
+        // The shared services word this refusal for someone looking at the app.
+        // An API caller has no page in front of them, so say where the form is.
+        const message =
+          code === "sending_not_approved"
+            ? `${err.message} Open ${approvalUrl()} in the Day3 app.`
+            : err.message;
+        return errorResponse(err.status, code, message, requestId, {
           headers: err.headers,
         });
       }

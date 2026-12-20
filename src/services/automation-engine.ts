@@ -1,5 +1,6 @@
 import { and, eq, gt, lte, sql } from "drizzle-orm";
 import type { Db } from "../db/client";
+import { SENDING_NOT_APPROVED_CODE, approvalBlocksSend } from "../lib/sending-approval";
 import {
   accounts,
   automationEdges,
@@ -687,6 +688,10 @@ export function accountHoldReason(account: Account | undefined, sandbox: boolean
   if (account.subscriptionStatus !== "active") return "subscription_inactive";
   if (account.riskStatus === "paused") return "risk_paused";
   if (!sandbox && !account.sendingEnabled) return "sending_disabled";
+  // Manual approval (lib/sending-approval.ts). A hold, like the rest: an
+  // enrollment waiting on a decision goes out once the account is approved,
+  // and is skipped by the usual staleness cutoff if that takes too long.
+  if (approvalBlocksSend(account, { sandbox })) return SENDING_NOT_APPROVED_CODE;
   return null;
 }
 

@@ -24,6 +24,10 @@ export type ApiErrorCode =
   | "contact_already_exists"
   | "email_suppressed"
   | "sending_disabled"
+  // The workspace has not been approved by a person to send to people outside
+  // its own organization (lib/sending-approval.ts). Terminal until an operator
+  // approves it: retrying does not help, the request form in the app does.
+  | "sending_not_approved"
   | "domain_not_verified"
   | "sandbox_recipient_not_allowed"
   // The automated pre-send safety review refused this content

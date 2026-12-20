@@ -52,6 +52,7 @@ import {
   parseListUnsubscribeUrl,
   recipientLimitError,
 } from "@/services/transactional";
+import { approvalBlocksSend, sendingNotApprovedApiMessage } from "@/lib/sending-approval";
 
 // Header values and the subject must not carry control characters — CR/LF is
 // the header-injection vector, and the rest never appear in legitimate mail.
@@ -225,6 +226,20 @@ export const POST = apiRoute(async (req, ctx) => {
       403,
       "sending_disabled",
       "Sending is disabled for this account. Check your subscription in the dashboard.",
+    );
+  }
+
+  // Manual approval (lib/sending-approval.ts): a new account may not reach
+  // people outside its own organization through the API until a person has
+  // approved it, whatever plan it is on. This is the gate the 2026-12-20 abuse
+  // run went through unchecked. A sandbox send is exempt because its recipients
+  // are restricted to the org's own members just below. Same rule and same
+  // code as every other door (checkSendEligibility, the worker re-checks).
+  if (approvalBlocksSend(account, { sandbox })) {
+    throw new ApiError(
+      403,
+      "sending_not_approved",
+      sendingNotApprovedApiMessage(account, process.env.APP_URL ?? "https://go.day3.app"),
     );
   }
 

@@ -1,5 +1,6 @@
 import { and, eq } from "drizzle-orm";
 import type { Db } from "../../db/client";
+import { approvalBlocksSend } from "../../lib/sending-approval";
 import {
   accounts,
   emailEvents,
@@ -93,13 +94,23 @@ export async function sendTransactionalEmail(
   // Eligibility can change between accept and send (risk pause, subscription
   // lapse). Sandbox rows come from free orgs whose sendingEnabled is false by
   // design, so they check risk/subscription only.
+  // The approval gate is re-checked for the same reason (the route refuses an
+  // unapproved account, but a row accepted before a decline must not send).
+  // Sandbox rows only reach the org's own members and never need approval.
+  const unapproved = !!account && approvalBlocksSend(account, { sandbox: email.sandbox });
   const eligible =
     account &&
     account.riskStatus !== "paused" &&
     account.subscriptionStatus === "active" &&
-    (email.sandbox || account.sendingEnabled);
+    (email.sandbox || account.sendingEnabled) &&
+    !unapproved;
   if (!eligible) {
-    await finishTerminal(db, email, "failed", "account is not eligible to send");
+    await finishTerminal(
+      db,
+      email,
+      "failed",
+      unapproved ? "account is not approved to send" : "account is not eligible to send",
+    );
     await logJob(db, {
       jobType: "send_transactional",
       entityType: "transactional_email",

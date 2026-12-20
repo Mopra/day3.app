@@ -1,5 +1,10 @@
 import type { Account } from "../db/schema";
 import {
+  SENDING_NOT_APPROVED_CODE,
+  approvalBlocksSend,
+  sendingNotApprovedMessage,
+} from "../lib/sending-approval";
+import {
   accountSandboxMode,
   SANDBOX_EXHAUSTED_MESSAGE,
   SANDBOX_MONTHLY_ALLOWANCE,
@@ -17,7 +22,9 @@ export type SendEligibility =
   // allowance — see services/sandbox.ts). Callers that persist or meter a send
   // must carry it through; callers that only ask "may I?" can ignore it.
   | { allowed: true; sandbox: boolean }
-  | { allowed: false; reason: string };
+  // `code` names a refusal a caller may need to tell apart from the rest (today
+  // only the approval gate), so both front doors can report it the same way.
+  | { allowed: false; reason: string; code?: string };
 
 // The single send gate, shared by the campaign submit/schedule/resume routes and
 // the onboarding state. Order matters: payment problems first (most actionable),
@@ -58,6 +65,20 @@ export function checkSendEligibility(account: Account): SendEligibility {
       return { allowed: false, reason: SANDBOX_EXHAUSTED_MESSAGE };
     }
     return { allowed: true, sandbox: true };
+  }
+
+  // Manual approval: past this point the send reaches people outside the org,
+  // and a new account may not do that until a person has approved it, whatever
+  // it pays for (lib/sending-approval.ts). Checked after the sandbox branch on
+  // purpose: a sandbox send only reaches the org's own members and stays open,
+  // so people can try the product while they wait. Before `sendingEnabled` so a
+  // paid, unapproved account reads the real reason rather than a generic one.
+  if (approvalBlocksSend(account, { sandbox: false })) {
+    return {
+      allowed: false,
+      reason: sendingNotApprovedMessage(account),
+      code: SENDING_NOT_APPROVED_CODE,
+    };
   }
 
   if (!account.sendingEnabled) {

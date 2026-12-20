@@ -78,6 +78,11 @@ import { MAX_SERIALIZED_BODY_CHARS, SectionsSchema, serializeSections } from "..
 import { SegmentFilterSchema, safeParseSegmentFilter } from "../lib/segment-filter";
 import { CampaignThemeSchema, resolveTheme, safeParseTheme } from "../lib/theme";
 import { planCanSend, planSandboxMode } from "../lib/plans-catalog";
+import {
+  SENDING_NOT_APPROVED_CODE,
+  approvalBlocksSend,
+  sendingNotApprovedMessage,
+} from "../lib/sending-approval";
 import { getQueue } from "../queue/producer";
 import { enrollSubscriber, type EnrollSource } from "./automation-enroll";
 import { sendCampaignTest, type TestSendResult } from "./campaign-send";
@@ -1404,6 +1409,19 @@ export async function listEnrollments(
   };
 }
 
+// The approval gate on a deliberate enroll (the Enrollments tab's button, POST
+// /v1/automations/{id}/enroll, the MCP tool): starting a flow of real mail to
+// one address is refused outright until a person has approved the account
+// (lib/sending-approval.ts). A sandbox automation only ever enrolls the org's
+// own members, so it stays open. The automatic audience-join trigger is not
+// refused here: those enrollments are created and then held at the send node
+// (accountHoldReason), so signups collected while a request is in review are
+// not lost.
+function assertEnrollApproved(account: Account, automation: Automation): void {
+  if (!approvalBlocksSend(account, { sandbox: automation.sandbox })) return;
+  throw new HttpError(403, sendingNotApprovedMessage(account), undefined, SENDING_NOT_APPROVED_CODE);
+}
+
 // Enroll by address. The subscriber must already exist in the automation's
 // audience; creating one is the caller's job (the v1 route does it when given
 // attributes), because "enroll" must never quietly grow the list.
@@ -1414,6 +1432,7 @@ export async function enrollByEmail(
   email: string,
   source: EnrollSource,
 ): Promise<EnrollResult> {
+  assertEnrollApproved(account, automation);
   const canonical = canonicalizeEmail(email);
   const subscriber = await db.query.subscribers.findFirst({
     where: and(
@@ -1445,6 +1464,8 @@ export async function enrollContactByApi(
       `This automation is ${automation.status === "draft" ? "not published" : automation.status}. Publish it in Day3 before enrolling anyone.`,
     );
   }
+  // Before the contact write below, so a refused enroll changes nothing.
+  assertEnrollApproved(account, automation);
   const email = canonicalizeEmail(input.email);
   if (!isValidEmail(email)) {
     throw new ApiError(400, "invalid_email", "Invalid email address", { param: "email" });

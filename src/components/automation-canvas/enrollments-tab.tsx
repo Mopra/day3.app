@@ -85,6 +85,11 @@ const HOLD_REASON_COPY: Record<string, { text: string; href?: string; cta?: stri
   subscription_inactive: { text: "subscription is past due", href: "/billing", cta: "Billing" },
   risk_paused: { text: "account paused for reputation", href: "/settings", cta: "Settings" },
   sending_disabled: { text: "plan cannot send yet", href: "/billing", cta: "Billing" },
+  sending_not_approved: {
+    text: "waiting for this workspace to be approved for sending",
+    href: "/approval",
+    cta: "Approval",
+  },
   account_missing: { text: "account not found" },
   automation_paused: { text: "waiting for you to resume" },
   from_identity_missing: { text: "no From address on this automation", cta: "Settings tab" },

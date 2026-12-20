@@ -16,7 +16,17 @@ import { signFormConfirmToken } from "../../services/form-token";
 import { renderFormConfirmationEmail } from "../../services/render-form";
 import { notifyAccountThrottled } from "../../services/notifications";
 import { releaseReservation, reserveQuota } from "../../services/quota";
-import { accountSandboxMode, SANDBOX_MONTHLY_ALLOWANCE } from "../../services/sandbox";
+import {
+  accountSandboxMode,
+  orgMemberEmails,
+  SANDBOX_MONTHLY_ALLOWANCE,
+} from "../../services/sandbox";
+import { canonicalizeEmail } from "../../lib/csv";
+import {
+  SENDING_APPROVAL_PATH,
+  approvalStage,
+  canSendToStrangers,
+} from "../../lib/sending-approval";
 
 // Prefix of the error thrown when the provider refused the send before
 // sending anything (rate_limited or transient: throttle, daily quota, account
@@ -127,6 +137,30 @@ export async function sendFormConfirmation(
   if (blocked) {
     await refuse(db, account, subscriber.id, blocked.code, blocked.notice);
     return;
+  }
+
+  // Manual approval (lib/sending-approval.ts). A confirmation goes to whoever
+  // typed an address into a public form, which is a stranger by definition, so
+  // an account no person has approved yet does not send it, on any plan
+  // (the free tier included: its confirmations reach real visitors too). The
+  // org's own members are exempt, so the form can still be tried end to end
+  // while the request is in review. The signup itself is kept as `pending`.
+  if (!canSendToStrangers(account)) {
+    const members = await orgMemberEmails(db, account.id);
+    if (!members.has(canonicalizeEmail(subscriber.email))) {
+      await refuse(db, account, subscriber.id, "account not approved to send", {
+        title: "Signup confirmations are waiting for your sending approval",
+        body:
+          approvalStage(account) === "not_requested"
+            ? "Someone signed up through your form, but I haven't approved this workspace for sending yet, so their confirmation email wasn't sent. Tell me what you'll use Day3 for and I'll take a look, usually within a day. The signup is saved."
+            : approvalStage(account) === "in_review"
+              ? "Someone signed up through your form while your request to send is still with me, so their confirmation email wasn't sent. The signup is saved, and I usually answer within a day."
+              : "Someone signed up through your form, but this workspace isn't approved for sending, so their confirmation email wasn't sent. The signup is saved.",
+        ctaHref: SENDING_APPROVAL_PATH,
+        ctaLabel: approvalStage(account) === "not_requested" ? "Tell me about your sending" : "See your request",
+      });
+      return;
+    }
   }
 
   // Confirmation must come from a verified sending identity, or SES rejects it.
