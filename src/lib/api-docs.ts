@@ -736,6 +736,13 @@ Suppressions (account-wide, not per audience)
     sends), so a free org draws all three from one monthly pool.
 17. **Transactional sends have their own rate bucket** (default 120/min per
     account) inside the general limit. A \`429\` still carries \`Retry-After\`.
+18. **\`403 sending_not_approved\` means a person has not approved this workspace
+    to send yet.** Every new workspace is reviewed before it may mail anyone
+    outside its own organization, on any plan. It applies to \`POST /emails\`,
+    campaign send and schedule, and automation enroll. Don't retry: tell the
+    user to open the link in the error message and fill in the short request
+    form. On the Free plan, sandbox sends to the organization's own members
+    still work meanwhile.
 
 ## Errors
 
@@ -752,7 +759,7 @@ Every failure uses one envelope. Branch on \`code\`, never on \`message\`:
 |------|-------|
 | 400 | \`invalid_request\`, \`invalid_email\`, \`invalid_filter\`, \`batch_too_large\`, \`email_suppressed\` |
 | 401 | \`invalid_api_key\`, \`revoked_api_key\` |
-| 403 | \`plan_limit_reached\`, \`sending_disabled\`, \`domain_not_verified\`, \`sandbox_recipient_not_allowed\`, \`insufficient_scope\`, \`test_keys_not_supported\`, \`forbidden\` |
+| 403 | \`plan_limit_reached\`, \`sending_disabled\`, \`sending_not_approved\`, \`domain_not_verified\`, \`sandbox_recipient_not_allowed\`, \`insufficient_scope\`, \`test_keys_not_supported\`, \`forbidden\` |
 | 404 | \`not_found\` (also returned for another account's ids; existence is never leaked) |
 | 409 | \`contact_already_exists\`, \`email_suppressed\`, \`idempotency_conflict\` |
 | 422 | \`immutable_field\` (e.g. changing a field's \`key\`) |

@@ -86,6 +86,11 @@ cron sweeps.
    test: it starts a flow of real mail to one address. `GET /v1/automations` is not.
    The one exception sends no mail: `webhooks:manage`, since a webhook is a feed of every address mailed.
 
+9. **A new account sends to strangers only after a person approves it**
+   (`accounts.sending_approval_status`; rule in `src/lib/sending-approval.ts`, never
+   the plan). Any new send path calls `approvalBlocksSend`, at accept and again in
+   its worker. Sandbox sends to own members are exempt. See `docs/sending-approval.md`.
+
 ## Page data loading
 
 A page under `app/(app)/` is a server component that calls `requireAccount()`, runs
@@ -110,6 +115,7 @@ Area detail lives in docs. Read the one you are touching:
 - DB pool, `withDeadline`, never `max_lifetime`, `/api/health`: `docs/health-monitoring.md`
 - Outbound webhooks and the SSRF boundary: `docs/webhooks.md`
 - Public API, MCP server, Day3 Markdown: `docs/api-v1-spec.md`
+- Manual approval of new accounts (gates, request form, admin queue): `docs/sending-approval.md`
 
 ## Commands
 

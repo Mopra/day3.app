@@ -139,7 +139,7 @@ One envelope everywhere:
 |------|------------------------|
 | 400 | `invalid_request`, `invalid_email`, `invalid_filter`, `batch_too_large` |
 | 401 | `invalid_api_key`, `revoked_api_key` |
-| 403 | `plan_limit_reached` (free-tier 500-subscriber cap), `test_keys_not_supported` |
+| 403 | `plan_limit_reached` (free-tier 500-subscriber cap), `test_keys_not_supported`, `sending_not_approved` (see "Sending approval" below) |
 | 404 | `not_found` (also returned for cross-account ids — never 403, don't leak existence) |
 | 409 | `contact_already_exists`, `email_suppressed`, `idempotency_conflict` |
 | 422 | `immutable_field` (e.g. changing a field's `key`) |
@@ -210,6 +210,35 @@ The public API enforces exactly the same rules as the app (hard rule #5):
   allowance is `403 plan_limit_reached`. Upgrading lifts both with no code
   change. Transactional sends draw from the same monthly email allowance as
   campaigns.
+
+### Sending approval
+
+Every new workspace is approved by a person before it may send to anyone outside
+its own organization, on any plan (`docs/sending-approval.md`). Until then every
+endpoint that puts mail in a stranger's inbox answers
+
+```json
+{ "error": { "code": "sending_not_approved",
+             "message": "This workspace is not yet approved to send ... https://go.day3.app/approval",
+             "request_id": "req_..." } }
+```
+
+with HTTP `403`:
+
+- `POST /v1/emails`, unless the send is a sandbox send (a free org mailing its
+  own members), which stays open.
+- `POST /v1/campaigns/{id}/send` and `POST /v1/campaigns/{id}/schedule`. A free
+  org's sandbox campaign stays open.
+- `POST /v1/automations/{id}/enroll`, unless the automation runs in sandbox mode.
+  Refused before the contact is created, so a refused enroll changes nothing.
+- `POST /v1/campaigns/{id}/test` when a recipient is not a member of the
+  organization.
+
+The code is terminal until an operator decides: retrying does not help. The
+message carries the URL of the request form in the app. Everything that sends no
+mail (audiences, contacts, fields, segments, topics, suppressions, campaign
+drafts, domains) is unaffected. The MCP server returns the same message, and
+`day3_context` reports it as `send_blocked_reason`.
 
 ---
 

@@ -95,6 +95,11 @@ buys no bandwidth but is not silent — it sends in **sandbox mode** (100/month,
 org members only; see below). **Every paid tier includes the AI assistant**; tiers
 differ in how large an AI allowance they carry.
 
+**Paying does not approve a workspace.** Every new workspace, on any plan, is
+reviewed by a person before it can send to anyone outside its own team (§6.7,
+"Manual approval"). Until then a paid workspace can send test emails to its own
+members and nothing else, and a Free workspace keeps its sandbox.
+
 The AI allowance is denominated in **credits — 1 credit = $0.01 of metered AI
 spend** — and has two buckets: a visible 5-hour rolling window (the meter in the
 sidebar) and a silent monthly backstop. The monthly figure is the worst case an
@@ -774,6 +779,32 @@ other. Each domain still opens to its own detail page.
   sender never affects campaigns already sent — each campaign snapshots its From at send.
 
 ### 6.7 Compliance & reputation
+- **Manual approval of every new workspace.** A person approves each new workspace
+  before it can put mail in a stranger's inbox. It exists because of 2026-12-20, when
+  a four-day-old paid account spammed through the transactional API and got the
+  whole SES account paused.
+  - **Three states:** `pending` (every new workspace), `approved`, `declined`. Every
+    workspace that existed when the feature shipped was approved by the migration.
+    The state is independent of the plan (paying does not approve) and of the
+    reputation pause, which is checked first and is the stronger stop.
+  - **What is held back:** campaign submit and schedule, transactional
+    `POST /v1/emails`, enrolling a contact in an automation (and any automation send
+    already under way, which is held and goes out once approved), and signup form
+    confirmations to anyone outside the team. Over the API and MCP the refusal is
+    `403 sending_not_approved` with a link to the form.
+  - **What still works:** everything else. Drafting, importing, domains, forms,
+    automations on the canvas, sandbox sends to the workspace's own members on the
+    Free plan, and test emails to its own members on any plan.
+  - **The request:** a short form, "Tell me what you'll use Day3 for", on the
+    dashboard, in the setup checklist and at `/approval`, which every send-blocked
+    notice links to. It asks what they will send (required, a sentence or two), where
+    their contacts come from (required) and their website (optional). After sending
+    it reads "Thanks, your request is with me. I review requests personally, usually
+    within a day", shows their answers, and lets them change the answers while they
+    wait. A declined workspace is pointed to connect@day3.app rather than back to the
+    form.
+  - **The decision** reaches the workspace's admins in the app and by email, written
+    in the first person by the founder. Staff decide from the queue in §6.9.
 - **One-click unsubscribe** (RFC 8058 / `List-Unsubscribe`) with HMAC-signed tokens,
   plus a public unsubscribe page. When the campaign was sent under a **topic**, the
   page offers "Only stop <topic> emails" alongside the full unsubscribe (the one-click
@@ -966,6 +997,12 @@ other. Each domain still opens to its own detail page.
   informational: it never feeds per-account enforcement (§6.7), which uses Day3's own ledger.
 - Per-account drill-down: pause/resume sending, usage, bounce/complaint rates, domains, campaigns.
 - **Campaign review queue:** approve & send, or block (with reason) flagged campaigns.
+- **Sending approvals queue** (`/admin/approvals`): the workspaces waiting for a manual
+  sending decision (§6.7), oldest request first, each with its answers, plan, signup
+  date, owner email and website, and **Approve** / **Decline**. A filter reaches
+  workspaces that have not asked yet (they can be approved by hand) and past
+  decisions (which can be reversed). Each new request is also mailed to the support
+  inbox, and each decision is written to the admin audit log.
 - Force-verify a domain; suppress addresses globally.
 - **Abuse response on the account page**: what the pre-send review has refused for
   this account (subject, From, verdict, and how many sends each verdict has stopped
@@ -1118,7 +1155,8 @@ time — the campaign returns to drafts with the reason, and you're told rather 
 left to discover it), a **campaign finishing sending** (with the reached count and a
 link to its results), **signups turned away at the free-plan subscriber cap**
 (throttled to once a day, with an upgrade link), a **sending domain that
-regressed** after having worked (verification or Return-Path lost, §6.5), and the
+regressed** after having worked (verification or Return-Path lost, §6.5), the
+**decision on a sending request** (approved or declined, §6.7), and the
 three reputation events of §6.7: a **campaign that paused itself** for its own bounce
 or complaint rate, a **reputation warning** for the workspace (at most once a week),
 and the **workspace being paused**. Each of those says what happened in numbers, why
@@ -1846,9 +1884,10 @@ send through the same ledger lookup as a campaign send.
 
 1. **Onboarding:** sign up → create/join an organization → **send yourself a real
    email straight away** (a starter template, to your own team, from the Day3 test
-   address, with nothing to configure) → verify a sending domain → bring in an
-   audience → send to real subscribers. Paying comes when you want to reach anyone
-   outside your own team.
+   address, with nothing to configure) → tell us what you'll use Day3 for (a person
+   approves every new workspace, usually within a day, §6.7) → verify a sending
+   domain → bring in an audience → send to real subscribers. Paying and being
+   approved both come before you reach anyone outside your own team.
 2. **Grow the list:** create a signup form → embed/share it → subscribers confirm
    (double opt-in) → they land in an audience.
 3. **Send a product update:** draft (optionally with AI) → test email → submit → Day3
