@@ -17,6 +17,8 @@ export type IdPrefix =
   | "img"
   | "rcp"
   | "eml"
+  // transactional_email_recipients: one recipient of one API email
+  | "emr"
   | "evt"
   | "sup"
   | "rsk"

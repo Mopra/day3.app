@@ -926,8 +926,10 @@ export const transactionalEmails = pgTable(
     fromEmail: text("from_email").notNull(),
     fromName: text("from_name"),
     replyTo: text("reply_to"),
-    // All recipients of the one message (Resend-style: a single email whose To
-    // header lists every address), max MAX_TRANSACTIONAL_RECIPIENTS.
+    // Every recipient of the one API email, max MAX_TRANSACTIONAL_RECIPIENTS.
+    // Each address is sent as its own provider message and tracked in
+    // transactional_email_recipients; rows sent before that table existed went
+    // out as a single message whose To header listed every address.
     to: jsonb("to").$type<string[]>().notNull(),
     subject: text("subject").notNull(),
     // Nullable two ways: at least one is required at send time, and both are
@@ -949,6 +951,10 @@ export const transactionalEmails = pgTable(
     status: text("status").$type<TransactionalEmailStatus>().notNull().default("queued"),
     error: text("error"),
     provider: text("provider"),
+    // Rows sent before per-recipient delivery: the id of the one shared
+    // message. Rows sent since: the id of the first recipient's message, kept
+    // only as a pointer for older readers; the SES webhook resolves new mail
+    // through transactional_email_recipients.provider_message_id.
     providerMessageId: text("provider_message_id"),
     // Stamped when a worker claims the row; the cron sweep fails rows locked
     // longer than the stuck-lock window (crashed worker mid-send).
@@ -974,6 +980,69 @@ export const transactionalEmails = pgTable(
     index("idx_transactional_emails_status").on(t.status),
     // Review trust (services/review-trust.ts) counts an account's delivered mail.
     index("idx_transactional_emails_account_status").on(t.accountId, t.status),
+  ],
+).enableRLS();
+
+// One row per recipient of a transactional email. Each recipient is its own
+// provider message (its own SES SendEmail call and message id), so a bounce,
+// a delivery or a spam complaint names exactly one address of exactly one
+// email. When all recipients shared one message, a single "report spam" click
+// named every one of them and the provider counted a complaint for each.
+//
+// `status` is the per-recipient send ledger, the same shape as
+// campaign_recipients: the worker claims a row with a guarded
+// queued -> sending UPDATE before it calls the provider, so a retried job can
+// never send the same address twice. The parent row's status is derived from
+// these rows (services/transactional-status.ts).
+//
+// Rows are created by the worker when it first claims the parent, never by the
+// API route, so an email accepted by an older web deploy (or queued before this
+// table existed) is picked up the same way. A parent with no rows here was sent
+// in the old single-message format.
+export const TRANSACTIONAL_RECIPIENT_STATUSES = [
+  "queued",
+  "sending",
+  "sent",
+  "delivered",
+  "bounced",
+  "complained",
+  "failed",
+  "suppressed",
+] as const;
+export type TransactionalRecipientStatus = (typeof TRANSACTIONAL_RECIPIENT_STATUSES)[number];
+
+export const transactionalEmailRecipients = pgTable(
+  "transactional_email_recipients",
+  {
+    id: text("id").primaryKey(),
+    accountId: text("account_id").notNull(),
+    emailId: text("email_id").notNull(),
+    address: text("address").notNull(),
+
+    status: text("status").$type<TransactionalRecipientStatus>().notNull().default("queued"),
+    error: text("error"),
+    provider: text("provider"),
+    providerMessageId: text("provider_message_id"),
+    // Stamped by the claim. A row left in `sending` under a parent whose lock
+    // went stale may or may not have reached the provider, so the sweep fails
+    // it and never retries it.
+    lockedAt: tstz("locked_at"),
+
+    sentAt: tstz("sent_at"),
+    deliveredAt: tstz("delivered_at"),
+    bouncedAt: tstz("bounced_at"),
+    complainedAt: tstz("complained_at"),
+
+    createdAt: tstz("created_at").notNull(),
+    updatedAt: tstz("updated_at").notNull(),
+  },
+  (t) => [
+    // One row per address per email: what makes creating the rows idempotent,
+    // and the index every read by email id uses.
+    uniqueIndex("uq_transactional_email_recipients_email_address").on(t.emailId, t.address),
+    // The SES webhook resolves a notification to its one recipient by this.
+    index("idx_transactional_email_recipients_provider_message_id").on(t.providerMessageId),
+    index("idx_transactional_email_recipients_account_status").on(t.accountId, t.status),
   ],
 ).enableRLS();
 
@@ -1728,6 +1797,7 @@ export type Campaign = typeof campaigns.$inferSelect;
 export type CampaignRecipient = typeof campaignRecipients.$inferSelect;
 export type EmailEvent = typeof emailEvents.$inferSelect;
 export type TransactionalEmail = typeof transactionalEmails.$inferSelect;
+export type TransactionalEmailRecipient = typeof transactionalEmailRecipients.$inferSelect;
 export type SuppressionEntry = typeof suppressionEntries.$inferSelect;
 export type RiskReview = typeof riskReviews.$inferSelect;
 export type ContentReview = typeof contentReviews.$inferSelect;
