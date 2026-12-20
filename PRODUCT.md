@@ -8,7 +8,7 @@
 > **Keep it current.** This document MUST be updated whenever a feature, flow,
 > price, limit, or integration changes. See [Maintaining this document](#maintaining-this-document).
 >
-> Last verified against the codebase: **2026-12-19**.
+> Last verified against the codebase: **2026-12-20**.
 
 ---
 
@@ -278,7 +278,7 @@ the fallback cron's nominal period with the exact one, without resetting usage.
 | **Campaign recipient** | A per-email send record — the source of truth for idempotent, no-duplicate delivery. Tracks delivery status (`pending`, `sending`, `sent`, `delivered`, `bounced`, `complained`, `unsubscribed`, `failed`, `skipped`). |
 | **Segment** | A saved, named filter over an audience's subscribers ("plan is pro"), evaluated live — never materialized. Campaigns can send to a segment instead of the whole audience. |
 | **Topic** | A subscription category on an audience ("Product updates", "Promotions"). Opt-out model (everyone in by default) or opt-in. Campaigns sent under a topic skip contacts who opted out; the unsubscribe page offers a per-topic opt-out. |
-| **Transactional email** | One email sent through the public API (`POST /v1/emails`) — password resets, receipts, magic links. Up to 50 recipients per message, tracked per email: `queued` → `sent` → `delivered` (or `bounced` / `complained` / `failed` / `suppressed`). Listed on the **Emails** page and addressable as `eml_…` over the API. |
+| **Transactional email** | One email sent through the public API (`POST /v1/emails`): password resets, receipts, magic links. Up to 10 recipients per message, tracked per email: `queued` → `sent` → `delivered` (or `bounced` / `complained` / `failed` / `suppressed`). Listed on the **Emails** page and addressable as `eml_…` over the API. |
 | **Form** | A hosted/embeddable signup form that captures new subscribers into an audience. |
 | **Suppression entry** | A blocklist record (per-account or global) that prevents sending to an address that unsubscribed, bounced, complained, or was manually suppressed. Account-scope entries are listed and removable on the **Suppressions** page (§6.7); global ones outlive the accounts that caused them and only support can lift them. |
 | **Import** | A CSV upload job that adds subscribers to an audience. |
@@ -828,7 +828,8 @@ other. Each domain still opens to its own detail page.
     trailing-window rate reaches 5% bounces (at least 20) or 0.1% complaints (at least
     2). Sending continues; the Metrics page's Reputation card goes amber.
   - **The workspace is paused** (one-way: only an operator lifts it, and pages on-call)
-    at **8% bounces with at least 50** of them or **0.3% complaints with at least 5**,
+    at **8% bounces with at least 50** of them or **0.3% complaints with at least 5**
+    (from at least 3 separate spam reports; a warning needs at least 2),
     or at the warning rate once **two campaigns** in the window have paused themselves.
     The notification explains that this is the line where SES would restrict the whole
     platform, that nothing sent is lost, and how to get re-enabled.
@@ -1004,7 +1005,7 @@ three kinds of mail do not share one shape:
   is no tracking pixel on a password reset, no tracked links in a receipt and no
   unsubscribe on either, so opens/clicks/unsubscribes are absent rather than zero.
   What it reports instead: volume **counted in addresses** (one API call can address
-  up to 50 people, and addresses are the unit the bandwidth meter and the provider
+  up to 10 people, and addresses are the unit the bandwidth meter and the provider
   both use) alongside the API-call count, delivered / bounced / complained,
   **"never sent"** (failed + suppressed — mail that never left, which usually means
   the integration needs fixing rather than the address), queued, and a **by-sender**
@@ -1221,7 +1222,8 @@ synchronous errors, copy-paste snippets, and a sandbox that works before paying.
 
 - `POST /v1/emails` — send. Body: `from` (any local-part on a **verified sending
   domain** — `"Acme <notify@acme.com>"` or a bare address; no pre-created sender
-  needed), `to` (string or array, up to **50 recipients** on one message),
+  needed), `to` (string or array, up to **10 recipients** on one message; more is a
+  `400` that states the limit),
   `subject`, `html` and/or `text`, optional `reply_to`, optional
   `list_unsubscribe`, custom `headers` (platform-owned ones like
   `List-Unsubscribe` are reserved), and string `tags`. Returns the email object
@@ -1276,9 +1278,14 @@ Bounces and complaints on transactional mail feed the suppression list **and
 count toward the account's reputation auto-pause** (§6.7) on equal footing with
 campaign sends — the API is the higher-volume path and the one that skips
 campaign review, so excluding it would have left the 4%-bounce guard blind
-exactly where it matters most. One API message can carry up to 50 recipients, so
-it counts as 50 attempted sends, and a bounce or complaint counts **only the
-addresses it actually names** rather than the whole message.
+exactly where it matters most. One API message can carry up to 10 recipients, so
+it counts as up to 10 sends against the monthly allowance, the new-account daily
+ramp and the reputation window, and a bounce or complaint counts **the addresses
+it actually names** rather than the whole message. A spam report the provider
+cannot pin on one recipient names several of them; it is one report that
+suppresses nobody, and it counts for every recipient it names, because that is
+what SES charges the shared sending account. The recipient ceiling used to be
+50; it is 10 so that one report cannot name dozens of people.
 
 **The Activity page** (§6.11) is the log: every API send sits in the same list as
 campaign sends, with status chips, recipient/subject search, a status filter, and
@@ -1288,7 +1295,7 @@ a rendered content preview (until the 30-day prune). Filtering the source to API
 panel carries verified from-domains, send/status/list snippets, and an AI context
 pack, and the empty state routes a first-time user to an API key. SES
 delivery/bounce/complaint webhooks update each email live, per recipient, since
-one message can carry fifty and SES reports each separately.
+one message can carry several and SES reports each separately.
 
 **Plans:** sends draw from the same monthly allowance as campaigns; the free
 tier gets the member-only 100/month sandbox (§4). Delivery lifecycle statuses,
@@ -1332,7 +1339,7 @@ moment the underlying row changes — never on a poll:
 
 Email events cover **both** campaign sends and transactional (`POST /v1/emails`)
 sends; the payload's `data.object` says which, and carries the ids to join on.
-A transactional message with fifty recipients produces one event *per address*,
+A transactional message with several recipients produces one event *per address*,
 matching how SES reports them.
 
 **Delivery guarantees.** At-least-once, and exactly-once in the normal case:

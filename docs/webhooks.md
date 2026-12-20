@@ -75,16 +75,17 @@ because that would mean an extra read on every message we send.
 | `email.failed` | Never left. `data.error` says why. |
 | `suppression.created` | An address was added to the suppression list. `data.reason` is one of `hard_bounce`, `complaint`, `unsubscribe`, `manual`, `provider_suppressed`. |
 
-A transactional message can carry up to 50 recipients, and the provider reports
+A transactional message can carry up to 10 recipients, and the provider reports
 per address, so you get one event per affected address, each with its own
 `data.email`, all sharing a `provider_message_id`.
 
 One exception: a spam complaint on a message with several recipients. The
-provider cannot say which recipient complained and lists them all. Day3 counts
-that as one complaint, suppresses nobody and sends no `email.complained` event,
+provider cannot say which recipient complained and lists them all. Day3 records
+that as one report, suppresses nobody and sends no `email.complained` event,
 since there is no address to name. `GET /v1/emails/{id}` still shows the message
-as `complained`. Send one message per recipient if you need complaints tied to
-an address.
+as `complained`. Your reputation is still charged for every recipient the report
+names, because that is what the provider charges. Send one message per
+recipient if you need complaints tied to an address, and counted as one.
 
 ## Verifying the signature
 

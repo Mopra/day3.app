@@ -311,18 +311,38 @@ The steps:
   webhook records soft bounces too and `payload_json` is text a `::jsonb` cast
   would throw on.
 - A transactional complaint that names more than one recipient is **one
-  complaint, attributed to nobody**. SES cannot tell which recipient of a
-  multi-recipient message pressed "report spam", so its notification lists the
-  whole destination list under one `feedbackId`. Counting that per address
-  turned one complaint on a 46-recipient message into 46 (2.39% of 1,924 sends)
-  and paused an honest account. The webhook now records a single `email_events`
-  row with a NULL `email` and suppresses nobody; the row id is derived from the
-  `feedbackId` (`src/services/ses-complaint.ts`), which is what keeps an SNS
-  redelivery a no-op, since the dedupe index cannot match a NULL email.
-  `TX_BAD_ADDRESS_COUNT_SQL` counts such a row once. No outbound
-  `email.complained` webhook fires for it, because that payload names an
-  address. A complaint naming exactly one address is unchanged: recorded
-  against it, suppressed, webhook emitted.
+  report, attributed to nobody, that weighs as many complaints as it names**.
+  SES cannot tell which recipient of a multi-recipient message pressed "report
+  spam", so its notification lists the whole destination list under one
+  `feedbackId`. Two incidents, one day apart, fixed the two halves:
+  - Counting it per address AND letting one report decide turned one click on a
+    46-recipient message into 46 complaints (2.39% of 1,924 sends) and paused an
+    honest account. So the webhook records a single `email_events` row with a
+    NULL `email` and suppresses nobody; the row id is derived from the
+    `feedbackId` (`src/services/ses-complaint.ts`), which is what keeps an SNS
+    redelivery a no-op, since the dedupe index cannot match a NULL email. And
+    every complaint tier needs separate reports behind it
+    (`MIN_COMPLAINT_REPORTS_FOR_WARNING` 2, `MIN_COMPLAINT_REPORTS_FOR_PAUSE`
+    3), so one click never warns or pauses.
+  - Counting it as ONE complaint let a workspace hide its rate by packing
+    recipients: on 2026-12-20 an account sent 3,901 recipients as 97 API
+    messages of up to 47, five reports named 182 recipients, SES counted 182
+    complaints and paused the whole platform, and Day3 counted 5 (0.13%) and
+    never paused. So the numerator is what SES charges:
+    `TX_BAD_RECIPIENT_COUNT_SQL` counts the recipients a report names, read
+    textually from the stored payload. `TX_BAD_ADDRESS_COUNT_SQL` still counts
+    such a row once, and that is the report count.
+  No outbound `email.complained` webhook fires for an ambiguous report, because
+  that payload names an address. A complaint naming exactly one address is
+  unchanged: recorded against it, suppressed, webhook emitted.
+- `POST /v1/emails` takes at most `MAX_TRANSACTIONAL_RECIPIENTS` (10) addresses
+  per message, down from 50, which bounds what one ambiguous report can cost.
+  The rule and its error text live in `recipientLimitError`
+  (`src/services/transactional.ts`).
+- The SES webhook re-judges the account on **every notification that recorded a
+  new bounce or complaint**, not only when the message's status flips. The flip
+  happens once per message, so the second bad recipient of a message used to
+  change the numbers without anything looking at them.
 - `scripts/review-reputation-pauses.ts` re-adjudicates existing pauses. It
   judges over the account's whole history, not the trailing window, because a
   paused account's window is empty by construction.

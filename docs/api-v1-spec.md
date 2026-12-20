@@ -247,9 +247,12 @@ worker job `src/queue/handlers/send-transactional.ts`; product docs in
 - `from` accepts a bare address or `"Name <addr>"`, and must be on a **verified
   sending domain** of the account — any local-part works, no pre-created sender
   needed. Otherwise `403 domain_not_verified`.
-- `to` is a string or an array of up to **50** addresses: ONE message whose To
-  header lists them all (not 50 separate emails). Addresses are canonicalized
-  and de-duplicated; each one counts against the monthly allowance.
+- `to` is a string or an array of up to **10** addresses: ONE message whose To
+  header lists them all (not 10 separate emails). More than 10 is a
+  `400 invalid_request` that states the limit: send one request per recipient,
+  or use a campaign to reach a list. Addresses are canonicalized and
+  de-duplicated; each one counts against the monthly allowance, the new-account
+  daily ramp and the reputation math.
 - `list_unsubscribe`: an absolute **https** URL, no embedded credentials. We
   build the RFC 8058 header pair from it (`List-Unsubscribe: <url>` plus
   `List-Unsubscribe-Post: List-Unsubscribe=One-Click`), which is why those two
