@@ -33,6 +33,7 @@ import {
   type DomainIdentityState,
 } from "../services/ses-identity";
 import { TRANSACTIONAL_BODY_RETENTION_DAYS } from "../services/transactional";
+import { giveUpOnQueuedEmails, recoverStuckEmail } from "../services/transactional-recipients";
 import { WEBHOOK_STUCK_LOCK_MS } from "../services/webhooks";
 import type { SendBudget } from "../email/send-budget";
 import { E_ACCOUNT_SUSPENDED } from "../email/ses";
@@ -106,12 +107,15 @@ export async function failStuckRecipients(
 }
 
 // Transactional emails need the same crash-recovery treatment as campaign
-// recipients, with the same duplicate-safety rule: a row stuck in "sending"
-// (worker crashed mid-send) may or may not have left, so it becomes "failed",
-// never "queued" again. Rows stuck in "queued", by contrast, provably never
-// sent (the claim is what flips them out of queued) — those get their job
-// re-enqueued (dead-lettered retries, Redis data loss) up to a give-up window,
-// after which they fail and release their quota reservation.
+// recipients, with the same duplicate-safety rule, applied per recipient (each
+// one is its own provider message): a recipient stuck in "sending" (worker
+// crashed mid-send) may or may not have left, so it becomes "failed", never
+// "queued" again. Recipients still "queued" provably never sent (the claim is
+// what flips them out of queued), so an email that has any goes back to the
+// queue and its job is re-enqueued (crash between recipients, dead-lettered
+// retries, Redis data loss) up to a give-up window, after which what is still
+// waiting fails and releases its quota reservation. An email with no recipient
+// rows is in the old single-message format and is failed or released whole.
 const TRANSACTIONAL_REQUEUE_MS = 15 * 60 * 1000; // healthy retries keep updatedAt fresher than this
 const TRANSACTIONAL_GIVE_UP_MS = 6 * 60 * 60 * 1000; // a 6h-late transactional email is better failed loudly
 // The one exception to the 6 hour rule: a row held because the provider has
@@ -156,20 +160,35 @@ export async function sweepTransactionalEmails(
 ): Promise<{ failed: number; requeued: number }> {
   const nowMs = now.getTime();
 
-  // 1) Crashed mid-send → failed (may have reached the provider; never retry).
+  // 1) Crashed mid-send. The recipient that was in flight is failed (it may
+  // have reached the provider; never retry), and the email either carries on
+  // with the recipients that were still waiting or is settled from the ones it
+  // has. Few rows by nature, so one at a time.
   const lockCutoff = new Date(nowMs - STUCK_LOCK_MINUTES * 60 * 1000).toISOString();
   const stuck = await db
-    .update(transactionalEmails)
-    .set({
-      status: "failed",
-      error: "send attempt did not complete (stuck lock)",
-      lockedAt: null,
-      updatedAt: nowIso(),
+    .select({
+      id: transactionalEmails.id,
+      accountId: transactionalEmails.accountId,
+      to: transactionalEmails.to,
     })
+    .from(transactionalEmails)
     .where(
       and(eq(transactionalEmails.status, "sending"), lt(transactionalEmails.lockedAt, lockCutoff)),
-    )
-    .returning({ accountId: transactionalEmails.accountId, to: transactionalEmails.to });
+    );
+  // A stuck recipient's message may have left (crash after handoff), so like
+  // the campaign sweep we release its reservation anyway: erring by one per
+  // crash beats permanently inflating the counter.
+  const byAccount = new Map<string, number>();
+  const release = (accountId: string, count: number) =>
+    byAccount.set(accountId, (byAccount.get(accountId) ?? 0) + count);
+  let stuckFailed = 0;
+  const resumed: Array<{ id: string; accountId: string }> = [];
+  for (const email of stuck) {
+    const recovered = await recoverStuckEmail(db, email, lockCutoff);
+    release(email.accountId, recovered.released);
+    if (recovered.outcome === "failed") stuckFailed++;
+    if (recovered.outcome === "requeued") resumed.push({ id: email.id, accountId: email.accountId });
+  }
 
   // 2) Queued too long overall → failed + reservation released (provably unsent).
   // Rows held by a provider suspension get the longer window and their own
@@ -191,7 +210,11 @@ export async function sweepTransactionalEmails(
         held,
       ),
     )
-    .returning({ accountId: transactionalEmails.accountId, to: transactionalEmails.to });
+    .returning({
+      id: transactionalEmails.id,
+      accountId: transactionalEmails.accountId,
+      to: transactionalEmails.to,
+    });
   const giveUpCutoff = new Date(nowMs - TRANSACTIONAL_GIVE_UP_MS).toISOString();
   const otherGivenUp = await db
     .update(transactionalEmails)
@@ -207,18 +230,26 @@ export async function sweepTransactionalEmails(
         sql`not ${held}`,
       ),
     )
-    .returning({ accountId: transactionalEmails.accountId, to: transactionalEmails.to });
+    .returning({
+      id: transactionalEmails.id,
+      accountId: transactionalEmails.accountId,
+      to: transactionalEmails.to,
+    });
   const givenUp = [...providerGivenUp, ...otherGivenUp];
 
-  // A stuck-lock row's email may have left (crash after handoff), so like the
-  // campaign sweep we release its reservation anyway — erring by ≤1 per crash
-  // beats permanently inflating the counter. Given-up rows provably never sent.
-  const byAccount = new Map<string, number>();
-  for (const row of [...stuck, ...givenUp]) {
-    byAccount.set(row.accountId, (byAccount.get(row.accountId) ?? 0) + row.to.length);
+  // Given-up recipients provably never sent. Their rows are failed to match,
+  // and an email that was already partly sent gets its status back from the
+  // recipients that did go out.
+  for (const [error, emails] of [
+    [TRANSACTIONAL_PROVIDER_UNAVAILABLE_ERROR, providerGivenUp],
+    [TRANSACTIONAL_GAVE_UP_ERROR, otherGivenUp],
+  ] as const) {
+    for (const [accountId, count] of await giveUpOnQueuedEmails(db, emails, error)) {
+      release(accountId, count);
+    }
   }
   for (const [accountId, count] of byAccount) {
-    await releaseReservation(db, accountId, count);
+    if (count > 0) await releaseReservation(db, accountId, count);
   }
 
   // 3) Queued with no live job → re-enqueue (idempotent: the handler's claim
@@ -232,7 +263,10 @@ export async function sweepTransactionalEmails(
       and(eq(transactionalEmails.status, "queued"), lt(transactionalEmails.updatedAt, requeueCutoff)),
     )
     .returning({ id: transactionalEmails.id, accountId: transactionalEmails.accountId });
-  for (const row of stale) {
+  // `resumed` are the crash survivors from stage 1: back in the queue with
+  // recipients still waiting, enqueued now rather than a sweep later. Their
+  // updatedAt was just stamped, so they are not in `stale` as well.
+  for (const row of [...resumed, ...stale]) {
     try {
       await jobsQueue.send({ type: "send_transactional", emailId: row.id, accountId: row.accountId });
     } catch (err) {
@@ -241,7 +275,7 @@ export async function sweepTransactionalEmails(
     }
   }
 
-  return { failed: stuck.length + givenUp.length, requeued: stale.length };
+  return { failed: stuckFailed + givenUp.length, requeued: resumed.length + stale.length };
 }
 
 // Double opt-in confirmations held by the provider. The handler throws on a

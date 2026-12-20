@@ -44,7 +44,7 @@ import { pathToFileURL } from "node:url";
 import { GetAccountCommand, SESv2Client } from "@aws-sdk/client-sesv2";
 import { and, asc, eq, gte, ilike, isNull, sql } from "drizzle-orm";
 import { createDb, type Db } from "../src/db/client";
-import { accounts, transactionalEmails } from "../src/db/schema";
+import { accounts, transactionalEmailRecipients, transactionalEmails } from "../src/db/schema";
 import { ACCOUNT_PAUSED_MESSAGE } from "../src/email/ses";
 import { nowIso } from "../src/lib/ids";
 import { QUEUE_NAME, type JobQueue } from "../src/queue/messages";
@@ -124,6 +124,22 @@ export async function requeuePausedFailure(
           sandbox: transactionalEmails.sandbox,
         });
       if (!row) return "already_taken";
+      // Rows the pause failed predate per-recipient delivery and have no
+      // recipient rows; the worker creates them when it claims the email. If
+      // one does have them, every recipient failed with the email's own error
+      // (that is the only way the email-level error can be the provider's
+      // text), so they go back to `queued` with it. Without this the worker
+      // would find nobody waiting and settle the email as failed again.
+      await tx
+        .update(transactionalEmailRecipients)
+        .set({ status: "queued", error: null, lockedAt: null, updatedAt: now })
+        .where(
+          and(
+            eq(transactionalEmailRecipients.emailId, id),
+            eq(transactionalEmailRecipients.accountId, row.accountId),
+            eq(transactionalEmailRecipients.status, "failed"),
+          ),
+        );
       const granted = await reserveQuota(
         tx as unknown as Db,
         row.accountId,
