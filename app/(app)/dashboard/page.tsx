@@ -1,6 +1,7 @@
 import { requireAccount, requireOnboardingState } from "@/api/context";
 import { listCampaigns } from "@/api/lists";
 import { computeAccountHealth } from "@/services/health";
+import { approvalView } from "@/lib/sending-approval";
 import { DashboardView } from "./dashboard-view";
 
 // The dashboard was the worst case of the fetch-on-mount pattern: three requests
@@ -21,6 +22,7 @@ export default async function DashboardPage() {
       account={account}
       health={health}
       onboarding={onboarding}
+      approval={approvalView(account)}
       // Only the five most recent are shown; "View all" goes to /campaigns.
       campaigns={campaigns.slice(0, 5)}
     />

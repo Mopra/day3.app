@@ -28,6 +28,8 @@ import { FirstSendView } from "@/components/first-send-view";
 import { UpgradeNudge, UsageBar, usageInfo } from "@/components/plan-usage";
 import type { Account, AccountHealth, CampaignListItem, OnboardingState } from "@/lib/types";
 import { customerPauseMessage } from "@/lib/pause-message";
+import { SendingApprovalCard } from "@/components/sending-approval-card";
+import type { ApprovalView } from "@/lib/sending-approval";
 
 // A single KPI tile. Every stat card shares this skeleton — a muted label with a
 // trailing icon, a prominent value, and a footer pinned to the bottom — so the
@@ -72,11 +74,14 @@ export function DashboardView({
   account,
   health,
   onboarding,
+  approval,
   campaigns,
 }: {
   account: Account;
   health: AccountHealth;
   onboarding: OnboardingState;
+  // The manual sending approval, as the request card shows it.
+  approval: ApprovalView;
   campaigns: CampaignListItem[];
 }) {
   const router = useRouter();
@@ -90,7 +95,7 @@ export function DashboardView({
   // domain, your list, a plan". See <FirstSendView> and
   // docs/dashboard-day-zero-plan.md §A5.
   if (!onboarding.hasSentRealCampaign) {
-    return <FirstSendView account={account} onboarding={onboarding} />;
+    return <FirstSendView account={account} onboarding={onboarding} approval={approval} />;
   }
 
   // Derived, once, so the value and footer of each card stay in sync.
@@ -157,6 +162,11 @@ export function DashboardView({
           on (or has exhausted) its monthly allowance and a bigger tier exists.
           Hidden when risk-paused, where the alert above is the real next step. */}
       {account.riskStatus !== "paused" && <UpgradeNudge account={account} />}
+
+      {/* The request to send to people outside the team (nothing once approved).
+          Hidden under a risk pause: the pause is the stronger stop, and its alert
+          above is the one thing to read. */}
+      {account.riskStatus !== "paused" && <SendingApprovalCard approval={approval} />}
 
       <OnboardingChecklist onboarding={onboarding} />
 

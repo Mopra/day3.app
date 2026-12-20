@@ -37,6 +37,7 @@ import {
 } from "@/components/ui/data-list";
 import { MenuItem } from "@/components/ui/menu";
 import { ApiError, useApi } from "@/lib/api";
+import { isSendingApprovalReason, sendingApprovalFixLink } from "@/lib/sending-approval";
 import {
   campaignStatusLabel,
   formatDateTime,
@@ -106,6 +107,8 @@ function riskGuidance(review: RiskReview | null): string[] {
 // `addressBlocked` below), so sending the user to Settings would be the worse of
 // the two paths.
 function fixLinkFor(reason: string): { href: string; label: string } | null {
+  // Checked first: the approval texts are matched exactly, not by keyword.
+  if (isSendingApprovalReason(reason)) return sendingApprovalFixLink(reason);
   const r = reason.toLowerCase();
   if (
     r.includes("subscription") ||

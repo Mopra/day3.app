@@ -13,6 +13,7 @@ import {
   Lock,
   Mail,
   Send,
+  ShieldCheck,
   Sparkles,
   Upload,
   Users,
@@ -28,6 +29,8 @@ import { useApi } from "@/lib/api";
 import { cn } from "@/lib/utils";
 import type { Account, OnboardingState } from "@/lib/types";
 import { customerPauseMessage } from "@/lib/pause-message";
+import { SendingApprovalCard } from "@/components/sending-approval-card";
+import { SENDING_APPROVAL_PATH, type ApprovalView } from "@/lib/sending-approval";
 
 // The dashboard a brand new account sees, in place of the tiles and the
 // recent-campaigns table.
@@ -63,9 +66,13 @@ type ChecklistStep = {
 export function FirstSendView({
   account,
   onboarding,
+  approval,
 }: {
   account: Account;
   onboarding: OnboardingState;
+  // The manual sending approval every new workspace goes through before its
+  // first real send (lib/sending-approval.ts).
+  approval: ApprovalView;
 }) {
   const api = useApi();
   const router = useRouter();
@@ -145,6 +152,22 @@ export function FirstSendView({
           },
         ]
       : []),
+    // Asked early on purpose: a person answers it, usually within a day, so the
+    // sooner it is sent the less likely it is to be the last thing in the way.
+    {
+      key: "approval",
+      title: "Tell me what you'll send",
+      description:
+        approval.stage === "in_review"
+          ? "Your request is with me. I review each one personally, usually within a day."
+          : approval.stage === "declined"
+            ? "I couldn't approve this workspace for sending. Open it to see what to do next."
+            : "I look at every new workspace before it can email people outside your team. A few sentences is plenty.",
+      done: approval.stage === "approved",
+      href: SENDING_APPROVAL_PATH,
+      cta: approval.stage === "not_requested" ? "Start" : "View",
+      icon: ShieldCheck,
+    },
     {
       key: "domain",
       title: "Send from your own address",
@@ -191,8 +214,12 @@ export function FirstSendView({
     : reason.includes("mailing address")
       ? { href: "/settings", cta: "Add address" }
       : { href: "/sending", cta: "Get started" };
-  const nextStep = firstSendDone ? steps.find((s) => !s.done) : undefined;
-  const readyForRealSend = firstSendDone && !nextStep;
+  // The approval step is never the hero: its form sits right above as its own
+  // card, and while it is in review there is nothing for the user to press.
+  const nextStep = firstSendDone
+    ? steps.find((s) => !s.done && s.key !== "approval")
+    : undefined;
+  const readyForRealSend = firstSendDone && steps.every((s) => s.done);
 
   return (
     <div className="space-y-6">
@@ -272,6 +299,16 @@ export function FirstSendView({
               <Button className="shrink-0" render={<Link href={blockedFix.href}>{blockedFix.cta}</Link>} />
             </CardContent>
           </Card>
+        </Reveal>
+      )}
+
+      {/* The request to send to people outside the team. Held back until the
+          first test email is out so day zero keeps its single action; the
+          checklist below links to the same form meanwhile. Hidden under a risk
+          pause, where the alert above is the one thing to read. */}
+      {firstSendDone && approval.stage !== "approved" && account.riskStatus !== "paused" && (
+        <Reveal>
+          <SendingApprovalCard approval={approval} />
         </Reveal>
       )}
 

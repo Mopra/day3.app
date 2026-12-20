@@ -127,9 +127,14 @@ export default function AdminOverviewPage() {
     <div className="space-y-6">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <h1 className="font-display text-2xl sm:text-3xl">Admin</h1>
-        <Link href="/admin/reviews" className="text-sm text-primary underline-offset-4 hover:underline">
-          Campaign reviews →
-        </Link>
+        <div className="flex items-center gap-4">
+          <Link href="/admin/approvals" className="text-sm text-primary underline-offset-4 hover:underline">
+            Sending approvals →
+          </Link>
+          <Link href="/admin/reviews" className="text-sm text-primary underline-offset-4 hover:underline">
+            Campaign reviews →
+          </Link>
+        </div>
       </div>
 
       <div className="grid gap-4 md:grid-cols-3">

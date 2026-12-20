@@ -27,11 +27,14 @@ import { useComposerSave } from "@/components/campaign-composer";
 import { RowActions } from "@/components/ui/data-list";
 import { MenuItem } from "@/components/ui/menu";
 import { useApi } from "@/lib/api";
+import { isSendingApprovalReason, sendingApprovalFixLink } from "@/lib/sending-approval";
 import type { Campaign, OnboardingState } from "@/lib/types";
 
 // Maps a send-blocking condition to the page that fixes it, so the user gets a
 // link rather than a dead-end message. (Mirrors the campaign detail page.)
 function fixLinkFor(reason: string): { href: string; label: string } | null {
+  // Checked first: the approval texts are matched exactly, not by keyword.
+  if (isSendingApprovalReason(reason)) return sendingApprovalFixLink(reason);
   const r = reason.toLowerCase();
   if (
     r.includes("subscription") ||
