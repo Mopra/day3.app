@@ -223,34 +223,47 @@ export async function returnEmailToQueue(
  * lock. Safe to call from anywhere at any time: it writes what the recipient
  * rows say and nothing else. Returns null for an email with no recipient rows
  * (the old format), which it does not touch.
+ *
+ * The read and the write are one transaction that holds the email's row lock.
+ * Several callers settle the same email at once (the worker after its last
+ * recipient, and one SES notification per recipient, each on its own web
+ * instance). Without the lock, a caller that read the recipients a moment
+ * earlier could write its older summary over a newer one: two deliveries
+ * landing together would leave the email `sent` for good with every recipient
+ * `delivered`. With it, whoever writes last also read last.
  */
 export async function settleEmail(
   db: Db,
   accountId: string,
   emailId: string,
 ): Promise<DerivedEmailState | null> {
-  const [email] = await db
-    .select({ to: transactionalEmails.to })
-    .from(transactionalEmails)
-    .where(and(eq(transactionalEmails.id, emailId), eq(transactionalEmails.accountId, accountId)));
-  if (!email) return null;
-  const recipients = await listEmailRecipients(db, accountId, emailId);
-  if (recipients.length === 0) return null;
-  const state = deriveEmailState(inToOrder(email.to, recipients));
-  await db
-    .update(transactionalEmails)
-    .set({
-      provider: state.provider,
-      providerMessageId: state.providerMessageId,
-      sentAt: state.sentAt,
-      deliveredAt: state.deliveredAt,
-      bouncedAt: state.bouncedAt,
-      complainedAt: state.complainedAt,
-      ...(state.status ? { status: state.status, error: state.error, lockedAt: null } : {}),
-      updatedAt: nowIso(),
-    })
-    .where(and(eq(transactionalEmails.id, emailId), eq(transactionalEmails.accountId, accountId)));
-  return state;
+  return db.transaction(async (tx) => {
+    const [email] = await tx
+      .select({ to: transactionalEmails.to })
+      .from(transactionalEmails)
+      .where(and(eq(transactionalEmails.id, emailId), eq(transactionalEmails.accountId, accountId)))
+      .for("update");
+    if (!email) return null;
+    // Read after the lock is held, so this sees every recipient change that
+    // committed before it (each statement takes a fresh snapshot).
+    const recipients = await listEmailRecipients(tx as unknown as Db, accountId, emailId);
+    if (recipients.length === 0) return null;
+    const state = deriveEmailState(inToOrder(email.to, recipients));
+    await tx
+      .update(transactionalEmails)
+      .set({
+        provider: state.provider,
+        providerMessageId: state.providerMessageId,
+        sentAt: state.sentAt,
+        deliveredAt: state.deliveredAt,
+        bouncedAt: state.bouncedAt,
+        complainedAt: state.complainedAt,
+        ...(state.status ? { status: state.status, error: state.error, lockedAt: null } : {}),
+        updatedAt: nowIso(),
+      })
+      .where(and(eq(transactionalEmails.id, emailId), eq(transactionalEmails.accountId, accountId)));
+    return state;
+  });
 }
 
 /**

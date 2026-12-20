@@ -248,6 +248,10 @@ export async function sendTransactionalEmail(
         continue;
       }
       outcome.sent++;
+      // The email row first, the webhook after: a receiver that reads
+      // GET /v1/emails/{id} on `email.sent` must already find the email sent
+      // (for one recipient this is the whole email, as it always was).
+      await settleEmail(db, account.id, email.id);
       // Dedupe-safe like every event insert: unique (providerMessageId,
       // eventType, email), and each recipient has its own message id.
       const sentEventId = newId("evt");
@@ -309,6 +313,7 @@ export async function sendTransactionalEmail(
       const error = result.error ?? "provider suppressed";
       if (await markRecipientUnsent(db, recipient, "suppressed", error)) {
         outcome.suppressed++;
+        await settleEmail(db, account.id, email.id); // before the webhook, as above
         await addSuppression(db, {
           accountId: account.id,
           email: recipient.address,
@@ -324,6 +329,7 @@ export async function sendTransactionalEmail(
     const error = result.error ?? "unknown error";
     if (await markRecipientUnsent(db, recipient, "failed", error)) {
       outcome.failed++;
+      await settleEmail(db, account.id, email.id); // before the webhook, as above
       await recordUnsent(db, email, [recipient], "failed", error);
     }
     if (error.startsWith(E_SENDER_NOT_VERIFIED)) {
@@ -366,8 +372,10 @@ export async function sendTransactionalEmail(
 // exactly-once: a recipient the sweep already failed is not in the result.
 async function failRemaining(db: Db, email: TransactionalEmail, error: string): Promise<number> {
   const failed = await failQueuedRecipients(db, email.accountId, email.id, error);
-  await recordUnsent(db, email, failed, "failed", error);
+  // Settled before the events go out, so the email already reads `failed` when
+  // a receiver looks it up on `email.failed`.
   await settleEmail(db, email.accountId, email.id);
+  await recordUnsent(db, email, failed, "failed", error);
   return failed.length;
 }
 
