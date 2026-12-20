@@ -58,8 +58,9 @@ type EmailEventSource =
       kind: "transactional";
       emailId: string;
       to: string[];
-      // The addresses THIS event is about, which for a 50-recipient
-      // transactional message is a subset of `to` — SES reports per address.
+      // The one address THIS event is about. `to` is every recipient of the
+      // API email; each of them is its own provider message and gets its own
+      // events.
       email: string;
     };
 

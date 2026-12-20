@@ -559,11 +559,13 @@ Emails (transactional sending)
     "tags": { "type": "password-reset" } }
   \`\`\`
   \`from\` + \`to\` + \`subject\` + (\`html\` and/or \`text\`) are required; the rest is
-  optional. \`to\` is a string or an array of up to 10 addresses (one message,
-  all visible in the To header). Returns the Email object with \`status:
-  "queued"\`. Delivery is asynchronous and takes a couple of seconds.
+  optional. \`to\` is a string or an array of up to 10 addresses. Each
+  recipient gets their own copy, addressed only to them: recipients do not see
+  each other. Returns ONE Email object for the call, with \`status: "queued"\`.
+  Delivery is asynchronous and takes a couple of seconds.
 - \`GET  /emails\`: list, newest first. Filter with \`?status=\`.
-- \`GET  /emails/{id}\`: one email + its delivery \`events\`.
+- \`GET  /emails/{id}\`: one email + its delivery \`events\` + the outcome per
+  address in \`recipients\` (\`[{ email, status, error }]\`).
 
 Audiences
 - \`GET    /audiences\`: list

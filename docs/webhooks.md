@@ -75,17 +75,24 @@ because that would mean an extra read on every message we send.
 | `email.failed` | Never left. `data.error` says why. |
 | `suppression.created` | An address was added to the suppression list. `data.reason` is one of `hard_bounce`, `complaint`, `unsubscribe`, `manual`, `provider_suppressed`. |
 
-A transactional message can carry up to 10 recipients, and the provider reports
-per address, so you get one event per affected address, each with its own
-`data.email`, all sharing a `provider_message_id`.
+A transactional email can have up to 10 recipients. Day3 sends each of them
+their own message, so every event is about exactly one address: `data.email`
+names it, `data.email_id` is the one email your API call created, and
+`provider_message_id` is that recipient's own message. An email to three people
+gives you three `email.sent` events, then a delivery, bounce or complaint event
+for each as it happens. (`email.sent` and `email.failed` used to fire once per
+email. Since 2026-12-20 they fire once per recipient.)
 
-One exception: a spam complaint on a message with several recipients. The
-provider cannot say which recipient complained and lists them all. Day3 records
-that as one report, suppresses nobody and sends no `email.complained` event,
-since there is no address to name. `GET /v1/emails/{id}` still shows the message
-as `complained`. Your reputation is still charged for every recipient the report
-names, because that is what the provider charges. Send one message per
-recipient if you need complaints tied to an address, and counted as one.
+A spam complaint therefore always names the one person who complained, that
+address is suppressed, and it counts as one complaint.
+
+Emails sent before 2026-12-20 went out as one message shared by all their
+recipients. A late complaint on one of those cannot be pinned on a recipient:
+the provider lists them all. Day3 records that as one report, suppresses nobody
+and sends no `email.complained` event, since there is no address to name.
+`GET /v1/emails/{id}` still shows the email as `complained`, and reputation is
+charged for every recipient the report names, because that is what the provider
+charged.
 
 ## Verifying the signature
 

@@ -16,6 +16,14 @@ Regression-pinned in `test/api-migration-flow.test.ts`.
 plus its read endpoints, with a free-tier sandbox mode. Tests:
 `test/transactional.test.ts`, `test/transactional-webhook.test.ts`.
 
+**Changed 2026-12-20: one provider message per recipient** (§2.0). An email
+with several `to` addresses used to be one message whose To header listed them
+all. Each recipient now gets their own message, addressed only to them. Same
+request, same single email id. Visible differences: recipients no longer see
+each other, `GET /v1/emails/{id}` adds `recipients` and an `email` on each
+event, and the `email.sent` / `email.failed` webhooks fire once per recipient.
+Tests: `test/transactional-per-recipient.test.ts`.
+
 Known deviations from the draft: contact `created_at`
 backdating (open question 3) is not implemented; suppression GET lists only the
 account's own entries (the single-email check also consults global entries).
@@ -276,8 +284,13 @@ worker job `src/queue/handlers/send-transactional.ts`; product docs in
 - `from` accepts a bare address or `"Name <addr>"`, and must be on a **verified
   sending domain** of the account — any local-part works, no pre-created sender
   needed. Otherwise `403 domain_not_verified`.
-- `to` is a string or an array of up to **10** addresses: ONE message whose To
-  header lists them all (not 10 separate emails). More than 10 is a
+- `to` is a string or an array of up to **10** addresses. The call creates ONE
+  email (one `eml_…` id), and Day3 delivers it as one message per recipient,
+  each addressed to that recipient alone. Recipients do not see each other in
+  the To header, and a reply-all reaches only the sender. (Until 2026-12-20 it
+  was a single message listing every address. It changed because a spam report
+  on a shared message names every recipient of it, and the provider counts a
+  complaint for each.) More than 10 is a
   `400 invalid_request` that states the limit: send one request per recipient,
   or use a campaign to reach a list. Addresses are canonicalized and
   de-duplicated; each one counts against the monthly allowance, the new-account
@@ -327,13 +340,41 @@ Response — the Email object, `202`-in-spirit but returned as `200`:
 
 `status` walks `queued` → `sent` → `delivered`, or ends at `bounced`,
 `complained`, `failed`, `suppressed`. Delivery is asynchronous (a
-top-priority worker job — a transactional send never waits behind a campaign
+top-priority worker job: a transactional send never waits behind a campaign
 drain) and normally completes within seconds. The internal `sending` state is
 reported as `queued`.
 
-**`GET /v1/emails/{id}`** adds `events`: the delivery timeline
-(`[{ "type": "sent", "created_at": … }, { "type": "delivery", … }]`), fed by
-the SES/SNS webhook. **`GET /v1/emails`** lists newest-first with cursor
+With several recipients, the email's `status` is a summary of theirs
+(`deriveEmailStatus` in `src/services/transactional-status.ts`):
+
+- `queued` while any recipient is still waiting to be sent.
+- Then the recipients the provider accepted decide it: `complained` if any of
+  them complained, else `bounced` if any hard-bounced, else `delivered` once
+  every one of them was delivered, else `sent`.
+- `failed` or `suppressed` only when no recipient was sent at all
+  (`suppressed` when every one was on the provider's suppression list).
+
+A partial failure is therefore not hidden behind `sent`: `error` reads
+`"1 of 3 recipients were not sent: bad@example.com (reason)"`, and the detail
+endpoint lists every recipient. With one recipient nothing changed: the email's
+status and error are that recipient's.
+
+**`GET /v1/emails/{id}`** adds two fields:
+
+- `recipients`: the outcome per address, in `to` order:
+  `[{ "email": "jane@example.com", "status": "delivered", "error": null }]`,
+  with the same status words as the email. `null` for an email sent before
+  2026-12-20 as a single shared message, where one address cannot be told from
+  the rest.
+- `events`: the delivery timeline
+  (`[{ "type": "sent", "email": "jane@example.com", "created_at": … }, { "type": "delivery", … }]`),
+  fed by the SES/SNS webhook. Each recipient has its own `sent` event, and
+  `email` says which recipient an event is about (`null` on a few old rows).
+
+Webhooks follow the same shape: every `email.*` event for a transactional
+email is about one recipient (`data.email`) and carries that recipient's own
+`provider_message_id`. `email.sent` and `email.failed` fire once per recipient,
+where they used to fire once per email. **`GET /v1/emails`** lists newest-first with cursor
 pagination and `?status=queued|sent|delivered|bounced|complained|failed|suppressed`.
 
 Suppression semantics differ from campaigns on purpose: a hard bounce,

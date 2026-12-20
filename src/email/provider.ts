@@ -5,8 +5,10 @@ export type SendEmailInput = {
   fromEmail: string;
   fromName: string;
   replyTo?: string;
-  // A single address (campaign sends) or several (transactional API sends —
-  // one message whose To header lists every address, Resend-style).
+  // One address per message is the rule for every send path, the
+  // transactional API included: a message with several recipients lets one
+  // spam report name all of them. The array form is kept for the provider
+  // implementations only; nothing passes more than one address.
   toEmail: string | string[];
   subject: string;
   // At least one body is required; transactional API sends may be text-only.

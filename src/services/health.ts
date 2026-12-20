@@ -277,8 +277,10 @@ export async function computeAccountHealth(db: Db, accountId: string): Promise<A
   // path that skips campaign review entirely — an account mailing a harvested
   // list through POST /v1/emails would otherwise never trip the auto-pause.
   //
-  // A message carries up to 50 recipients, so the denominator weighs
-  // jsonb_array_length(to) rather than one row per message.
+  // An email carries up to 10 recipients (each its own provider message), so
+  // the denominator weighs jsonb_array_length(to) rather than one row per
+  // email. An email where some recipients could not be sent is still weighed
+  // whole here, which errs toward a slightly lower rate on a rare case.
   const [txAttemptedRow] = await db
     .select({
       count: sql<number>`coalesce(sum(jsonb_array_length(${transactionalEmails.to})), 0)`.as(

@@ -176,9 +176,9 @@ export async function accountAutomationMetrics(
 
 /* ─────────────────────── transactional (API) sends ─────────────────────── */
 
-// Transactional mail is metered in ADDRESSES, not messages: one message carries
-// up to MAX_TRANSACTIONAL_RECIPIENTS visible To addresses, the quota reserves
-// `to.length`, and SES counts every one of them. So volume weighs
+// Transactional mail is metered in ADDRESSES, not API calls: one email carries
+// up to MAX_TRANSACTIONAL_RECIPIENTS addresses (each sent its own provider
+// message), the quota reserves `to.length`, and SES counts every one of them. So volume weighs
 // jsonb_array_length(to) — the same unit the bandwidth meter and the reputation
 // guard use — while `messages` is kept alongside it as the API-call count,
 // because "3,400 emails over 3,400 calls" and "3,400 emails over 68 calls" are

@@ -44,11 +44,19 @@ Two rules shape every answer below:
   flight and re-fans the campaign out at full lane width. Customer sees: the
   campaign pauses for up to 15 minutes, then finishes; the recipient list shows
   at most `SEND_LANES` failures with the reason "send attempt did not complete".
-- **Transactional email in flight.** The one claimed row (`sending`) is failed
-  by the sweep after 15 min; the caller sees `failed` on `GET /v1/emails/{id}`
-  and can resend deliberately. Rows still `queued` are unaffected: their job is
-  redelivered by BullMQ when the worker returns, and the sweep re-enqueues any
-  that have no live job.
+- **Transactional email in flight.** An email is one provider message per
+  recipient (`transactional_email_recipients`), each claimed `queued` to
+  `sending` just before its own SES call. After a crash the recipients already
+  sent stay `sent`. The one that was in flight is failed by the sweep after
+  15 min (it may have left, so it is never retried), and the caller sees it as
+  `failed` in `recipients` on `GET /v1/emails/{id}` and can resend to that
+  address deliberately. Recipients still `queued` provably never left: the
+  sweep puts the email back in the queue and enqueues it, and only they are
+  sent (`recoverStuckEmail` in `src/services/transactional-recipients.ts`).
+  Emails still `queued` are unaffected: their job is redelivered by BullMQ when
+  the worker returns, and the sweep re-enqueues any that have no live job. An
+  email claimed by a worker from before per-recipient delivery has no recipient
+  rows and is failed whole, as before.
 - **Automation send in flight.** The ledger row follows the campaign rule
   (`attempted_at` set → failed, unset → back to pending). The enrollment does
   NOT: after 15 min the sweep puts it back to `active`, due now, and the
@@ -133,7 +141,12 @@ few seconds. Nothing is failed.
   `MessageRejected` stays terminal. Rows that pause failed before it was
   classified are recovered with `npm run emails:requeue-paused` (dry run by
   default).
-  - **Transactional rows** return to `queued` and retry. The sweep normally
+  - **Transactional rows** return to `queued` and retry, per recipient: the
+    recipient that was refused and every one after it stay `queued`, the ones
+    already sent keep their outcome, and the retry sends only those still
+    waiting. When the sweep finally gives up, it fails only the waiting
+    recipients and releases only their quota; an email that was partly sent
+    keeps the status its sent recipients give it. The sweep normally
     gives up on a row 6 hours after it was created; a row held by the
     suspension waits 24 hours (`TRANSACTIONAL_SUSPENSION_GIVE_UP_MS`), then
     fails with "the email provider was unavailable for 24 hours". The hold is

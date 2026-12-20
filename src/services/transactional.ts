@@ -13,16 +13,21 @@ export const TRANSACTIONAL_SUPPRESSION_REASONS: SuppressionReason[] = [
   "provider_suppressed",
 ];
 
-// One message, up to 10 visible To addresses.
+// One API email, up to 10 recipients.
 //
 // This was 50, the ceiling Resend and SES allow. A transactional email goes to
 // the people it is about (the buyer, the account owner, an on-call rota), and
-// one with dozens of addresses is a broadcast wearing a different name. It is
-// also where reputation accounting breaks down: every address shares one SES
-// message id, so a spam report on the message names all of them and SES charges
-// the shared sending account for each. On 2026-12-20 a workspace sent 3,901
-// recipients as 97 messages of up to 47, and five reports named 188
-// recipients (AWS showed 182 complaints at the time). A small ceiling bounds what one report can cost.
+// one with dozens of addresses is a broadcast wearing a different name.
+//
+// Each recipient is sent as its own provider message, addressed to that
+// recipient alone (queue/handlers/send-transactional.ts). They used to share
+// one message, and that is where reputation accounting broke down: a spam
+// report on a shared message names every recipient of it and SES charges the
+// shared sending account for each. On 2026-12-20 a workspace sent 3,901
+// recipients as 97 messages of up to 47, and five reports named 188 recipients
+// (AWS showed 182 complaints at the time). With one message per recipient a
+// report can only ever name one person. The ceiling stays: it is what keeps
+// this API from being used as a broadcast.
 export const MAX_TRANSACTIONAL_RECIPIENTS = 10;
 
 // The 400 a caller gets for too many `to` addresses, or null when the count is

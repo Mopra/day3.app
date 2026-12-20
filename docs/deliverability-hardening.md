@@ -310,7 +310,22 @@ The steps:
   bounce rate on its own. That query filters `bounceType` textually because the
   webhook records soft bounces too and `payload_json` is text a `::jsonb` cast
   would throw on.
-- A transactional complaint that names more than one recipient is **one
+- **One SES message per recipient (2026-12-20).** `POST /v1/emails` still
+  takes up to 10 addresses and returns one email id, but the worker sends each
+  address its own message (`src/queue/handlers/send-transactional.ts`) and
+  stores its SES message id on its own row in `transactional_email_recipients`.
+  The SES webhook resolves a notification through that table first
+  (`handleRecipientEvent` in `app/api/webhooks/ses/route.ts`), so a bounce or a
+  complaint is exactly one address: one `email_events` row carrying it, one
+  suppression, one count. A report can no longer name anybody else, because
+  nobody else was on the message, so the multiplier described next cannot
+  happen to new mail. The address is taken from our row, not from the
+  notification.
+- Mail sent before that shared one message per email, and the rest of this
+  item is how a complaint on such a message is handled. The path is kept so
+  history reads the same and a late report is still weighed
+  (`handleTransactionalEvent`, reached only when no recipient row matches).
+  A transactional complaint that names more than one recipient is **one
   report, attributed to nobody, that weighs as many complaints as it names**.
   SES cannot tell which recipient of a multi-recipient message pressed "report
   spam", so its notification lists the whole destination list under one
@@ -336,7 +351,9 @@ The steps:
   that payload names an address. A complaint naming exactly one address is
   unchanged: recorded against it, suppressed, webhook emitted.
 - `POST /v1/emails` takes at most `MAX_TRANSACTIONAL_RECIPIENTS` (10) addresses
-  per message, down from 50, which bounds what one ambiguous report can cost.
+  per email, down from 50. It was lowered to bound what one ambiguous report
+  could cost; with one message per recipient it is what keeps the API from
+  being used as a broadcast.
   The rule and its error text live in `recipientLimitError`
   (`src/services/transactional.ts`).
 - The SES webhook re-judges the account on **every notification that recorded a
