@@ -478,7 +478,7 @@ function TransactionalDelivery({ tx }: { tx: TransactionalMetrics }) {
           <div>
             <CardTitle>Delivery</CardTitle>
             <p className="mt-0.5 text-xs text-muted-foreground">
-              Counted in addresses: one API call can address up to 50 people
+              Counted in addresses: one API call can address up to 10 people
             </p>
           </div>
           <span className="text-sm text-muted-foreground tabular-nums">

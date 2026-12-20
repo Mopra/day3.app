@@ -418,7 +418,7 @@ export type AutomationMetricsRow = {
 // unsubscribe, so opens/clicks/unsubscribes do not exist here and must not be
 // faked as zeroes in a shared type. What it has instead is `failed`/`suppressed`
 // — mail that never left, which for an integration is the number that matters —
-// and two units, because one API call can address up to 50 people.
+// and two units, because one API call can address several people.
 //
 // Every count is in ADDRESSES (the unit the bandwidth meter and SES both use)
 // except `messages`, which is the API-call count.

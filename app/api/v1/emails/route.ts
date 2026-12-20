@@ -43,7 +43,6 @@ import {
   MAX_TAGS,
   MAX_TEXT_BYTES,
   MAX_TOTAL_BYTES,
-  MAX_TRANSACTIONAL_RECIPIENTS,
   SANDBOX_MONTHLY_ALLOWANCE,
   TRANSACTIONAL_SUPPRESSION_REASONS,
   emailDomain,
@@ -51,6 +50,7 @@ import {
   isSendableAddress,
   parseFromAddress,
   parseListUnsubscribeUrl,
+  recipientLimitError,
 } from "@/services/transactional";
 
 // Header values and the subject must not carry control characters — CR/LF is
@@ -82,7 +82,9 @@ const SendSchema = z.object({
   from: z.string().trim().min(1).max(400),
   to: z.union([
     z.string().trim().max(320),
-    z.array(z.string().trim().max(320)).min(1).max(MAX_TRANSACTIONAL_RECIPIENTS),
+    // The recipient ceiling is checked in the handler (recipientLimitError),
+    // so the caller is told the limit instead of a generic array error.
+    z.array(z.string().trim().max(320)).min(1),
   ]),
   subject: z.string().min(1).max(MAX_SUBJECT_LENGTH),
   html: z.string().max(MAX_HTML_BYTES).optional(),
@@ -114,6 +116,8 @@ export const POST = apiRoute(async (req, ctx) => {
   }
 
   const rawTo = Array.isArray(body.to) ? body.to : [body.to];
+  const tooMany = recipientLimitError(rawTo.length);
+  if (tooMany) throw new ApiError(400, "invalid_request", tooMany, { param: "to" });
   const to: string[] = [];
   const seen = new Set<string>();
   for (const raw of rawTo) {
@@ -367,7 +371,7 @@ export const POST = apiRoute(async (req, ctx) => {
     await releaseReservation(db, account.id, granted);
     // A young account can be denied with plenty of plan left, so ask which
     // ceiling actually bit before telling the caller to upgrade.
-    const { message: rampMessage } = await quotaBlockReason(db, account.id);
+    const { message: rampMessage } = await quotaBlockReason(db, account.id, new Date(), to.length);
     throw new ApiError(
       403,
       "plan_limit_reached",

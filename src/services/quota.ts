@@ -136,18 +136,24 @@ export async function releaseReservation(
  * email limit reached. Upgrade your plan." is actively misleading to a
  * day-old account that has plenty of plan left and simply hit its ramp — that
  * customer would upgrade and still be stuck.
+ *
+ * `amount` is how many sends the refused request asked for. A request for
+ * several recipients is refused whole when the ramp has fewer left than it
+ * needs, and its partial grant is released, so the day's count sits just UNDER
+ * the ceiling when this runs. Without the amount that read as "the plan".
  */
 export async function quotaBlockReason(
   db: Db,
   accountId: string,
   now: Date = new Date(),
+  amount = 1,
 ): Promise<{ limitedBy: "ramp" | "plan"; message: string | null }> {
   const account = await db.query.accounts.findFirst({ where: eq(accounts.id, accountId) });
   if (!account) return { limitedBy: "plan", message: null };
 
   const dailyLimit = rampDailyLimit(account, now);
   const spentToday = account.dailySentDate === utcDayKey(now) ? account.dailySentCount : 0;
-  if (dailyLimit !== null && spentToday >= dailyLimit) {
+  if (dailyLimit !== null && spentToday + Math.max(1, amount) > dailyLimit) {
     return { limitedBy: "ramp", message: rampExhaustedMessage(dailyLimit) };
   }
   return { limitedBy: "plan", message: null };

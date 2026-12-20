@@ -163,7 +163,7 @@ export function buildEmailSnippets(ctx: ApiDocsContext): SnippetTask[] {
       id: "send-email",
       label: "Send an email",
       blurb:
-        "One transactional email: a password reset, receipt or magic link. `from` is any address on a verified sending domain; `to` takes up to 50 addresses. Set `Idempotency-Key` so a network retry can never double-send.",
+        "One transactional email: a password reset, receipt or magic link. `from` is any address on a verified sending domain; `to` takes up to 10 addresses. Set `Idempotency-Key` so a network retry can never double-send.",
       curl: `curl -X POST "${base}/emails" \\
   -H "Authorization: Bearer $DAY3_API_KEY" \\
   -H "Content-Type: application/json" \\
@@ -559,7 +559,7 @@ Emails (transactional sending)
     "tags": { "type": "password-reset" } }
   \`\`\`
   \`from\` + \`to\` + \`subject\` + (\`html\` and/or \`text\`) are required; the rest is
-  optional. \`to\` is a string or an array of up to 50 addresses (one message,
+  optional. \`to\` is a string or an array of up to 10 addresses (one message,
   all visible in the To header). Returns the Email object with \`status:
   "queued"\`. Delivery is asynchronous and takes a couple of seconds.
 - \`GET  /emails\`: list, newest first. Filter with \`?status=\`.

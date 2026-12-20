@@ -22,6 +22,7 @@ import {
   enforceAccountHealth,
 } from "../src/services/health";
 import { releaseReservation } from "../src/services/quota";
+import { utcDayKey } from "../src/services/send-ramp";
 import { FakeQueue, RecordingProvider, seedAccount, seedDomain, testDb } from "./helpers";
 
 // POST /v1/emails resolves its DB via getDb (inside requireApiKey), enqueues
@@ -193,6 +194,74 @@ describe("POST /v1/emails — accept path", () => {
     const email = await body(res);
     expect(email.to).toEqual(["a@example.com", "b@example.com"]);
     expect(await usage(account.id)).toBe(2);
+  });
+
+  it("counts every recipient of one message against quota and reputation", async () => {
+    const to = Array.from({ length: 10 }, (_, i) => `r${i}@example.com`);
+    const res = await postEmail(sendBody({ to }));
+    expect(res.status).toBe(200);
+    const email = await body(res);
+    expect(email.to).toHaveLength(10);
+
+    const acct = (await currentDb.query.accounts.findFirst({ where: eq(accounts.id, account.id) }))!;
+    expect(acct.monthlyEmailSentCount).toBe(10);
+    expect(acct.dailySentCount).toBe(10);
+
+    const provider = new RecordingProvider();
+    await sendTransactionalEmail(
+      { emailId: email.id, accountId: account.id },
+      { db: currentDb, emailProvider: provider },
+    );
+    // One message at the provider, ten sends in the reputation window.
+    expect(provider.sent).toHaveLength(1);
+    expect((await computeAccountHealth(currentDb, account.id)).attempted).toBe(10);
+    expect(await usage(account.id)).toBe(10);
+  });
+
+  it("refuses more than 10 recipients and says what the limit is", async () => {
+    const to = Array.from({ length: 11 }, (_, i) => `r${i}@example.com`);
+    const res = await postEmail(sendBody({ to }));
+    expect(res.status).toBe(400);
+    const { error } = await body(res);
+    expect(error.code).toBe("invalid_request");
+    expect(error.param).toBe("to");
+    expect(error.message).toMatch(/at most 10 recipients per email \(this request has 11\)/);
+
+    // Nothing was accepted: no row, no reservation, no job.
+    expect(await usage(account.id)).toBe(0);
+    expect(await currentDb.select().from(transactionalEmails)).toHaveLength(0);
+    expect(fakeQueue.messages).toHaveLength(0);
+  });
+
+  it("applies the new-account ramp per recipient, not per request", async () => {
+    // A day-0 workspace 5 sends short of its 250-a-day ramp, on a large plan.
+    await currentDb
+      .update(accounts)
+      .set({
+        createdAt: nowIso(),
+        rampLiftedAt: null,
+        monthlyEmailLimit: 100_000,
+        dailySentCount: 245,
+        dailySentDate: utcDayKey(),
+      })
+      .where(eq(accounts.id, account.id));
+    const recipients = (n: number) => Array.from({ length: n }, (_, i) => `r${i}@example.com`);
+
+    // One request, but six sends: over the ceiling, refused whole.
+    const over = await postEmail(sendBody({ to: recipients(6) }));
+    expect(over.status).toBe(403);
+    const { error } = await body(over);
+    expect(error.code).toBe("plan_limit_reached");
+    expect(error.message).toMatch(/250-email ceiling/);
+    let acct = (await currentDb.query.accounts.findFirst({ where: eq(accounts.id, account.id) }))!;
+    expect(acct.dailySentCount).toBe(245); // the partial grant was released
+    expect(acct.monthlyEmailSentCount).toBe(0);
+
+    // Five fit exactly, and spend the rest of the day.
+    expect((await postEmail(sendBody({ to: recipients(5) }))).status).toBe(200);
+    acct = (await currentDb.query.accounts.findFirst({ where: eq(accounts.id, account.id) }))!;
+    expect(acct.dailySentCount).toBe(250);
+    expect((await postEmail(sendBody({ to: "one@example.com" }))).status).toBe(403);
   });
 
   it("replays an Idempotency-Key hit without a second row or reservation", async () => {

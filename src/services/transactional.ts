@@ -13,8 +13,28 @@ export const TRANSACTIONAL_SUPPRESSION_REASONS: SuppressionReason[] = [
   "provider_suppressed",
 ];
 
-// Resend-compatible ceiling: one message, up to 50 visible To addresses.
-export const MAX_TRANSACTIONAL_RECIPIENTS = 50;
+// One message, up to 10 visible To addresses.
+//
+// This was 50, the ceiling Resend and SES allow. A transactional email goes to
+// the people it is about (the buyer, the account owner, an on-call rota), and
+// one with dozens of addresses is a broadcast wearing a different name. It is
+// also where reputation accounting breaks down: every address shares one SES
+// message id, so a spam report on the message names all of them and SES charges
+// the shared sending account for each. On 2026-12-20 a workspace sent 3,901
+// recipients as 97 messages of up to 47, and five reports became 182
+// complaints. A small ceiling bounds what one report can cost.
+export const MAX_TRANSACTIONAL_RECIPIENTS = 10;
+
+// The 400 a caller gets for too many `to` addresses, or null when the count is
+// allowed. A plain rule so the API route, and any later front door, state the
+// same limit in the same words.
+export function recipientLimitError(count: number): string | null {
+  if (count <= MAX_TRANSACTIONAL_RECIPIENTS) return null;
+  return (
+    `to: at most ${MAX_TRANSACTIONAL_RECIPIENTS} recipients per email (this request has ${count}). ` +
+    `Send one request per recipient, or use a campaign to reach a list.`
+  );
+}
 
 // The sandbox carve-out for free (set-up-only) orgs — real sends to the org's
 // own members, on a small shared monthly allowance — is not transactional-only:
