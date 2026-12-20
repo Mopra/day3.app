@@ -187,9 +187,27 @@ export default function AdminAccountPage() {
           <Badge variant={account.riskStatus === "normal" ? "outline" : "destructive"}>
             {account.riskStatus}
           </Badge>
+          {/* Only while it matters: an approved account is the normal case. */}
+          {account.sendingApprovalStatus && account.sendingApprovalStatus !== "approved" && (
+            <Badge variant={account.sendingApprovalStatus === "declined" ? "destructive" : "secondary"}>
+              sending {account.sendingApprovalStatus}
+            </Badge>
+          )}
           {signupOrigin?.agent && <Badge variant="outline">Agent sign-up</Badge>}
         </div>
-        <div className="flex gap-2">
+        <div className="flex flex-wrap gap-2">
+          {/* The manual sending approval (lib/sending-approval.ts). The answers
+              the account filed are on /admin/approvals; this is the same
+              decision, reachable from the account. */}
+          {account.sendingApprovalStatus && account.sendingApprovalStatus !== "approved" && (
+            <Button
+              variant="outline"
+              disabled={busy}
+              onClick={() => act(`/api/admin/accounts/${account.id}/approve-sending`)}
+            >
+              Approve sending
+            </Button>
+          )}
           <Button
             variant="outline"
             disabled={busy}

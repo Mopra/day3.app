@@ -23,6 +23,9 @@ export type Account = {
   sendingEnabled: boolean;
   riskStatus: string;
   pausedReason: string | null;
+  // Manual sending approval: "pending" | "approved" | "declined"
+  // (lib/sending-approval.ts). Optional because not every route returns it.
+  sendingApprovalStatus?: string;
   companyAddress: string | null;
   // New-account send ramp (services/send-ramp.ts): how much of today's ceiling
   // is spent, and whether an operator has lifted the ceiling entirely.

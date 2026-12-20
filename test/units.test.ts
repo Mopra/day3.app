@@ -820,6 +820,9 @@ describe("send eligibility", () => {
     monthlyEmailSentCount: 0,
     monthlyEmailLimit: 100,
     pausedReason: null,
+    // Approved by a person (lib/sending-approval.ts); the gate itself is
+    // covered in sending-approval.test.ts.
+    sendingApprovalStatus: "approved",
   } as unknown as Account;
 
   it("allows an active, enabled, under-quota account", () => {

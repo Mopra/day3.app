@@ -266,7 +266,7 @@ describe("the rule", () => {
       expect(isSendingApprovalReason(message)).toBe(true);
       expect(message).not.toMatch(trap);
       // House style: no dashes as punctuation.
-      expect(message).not.toMatch(/[–—]|--/);
+      expect(message).not.toMatch(/[\u2013\u2014]|--/);
     }
     expect(isSendingApprovalReason("Verify a sending domain before you can send.")).toBe(false);
   });
