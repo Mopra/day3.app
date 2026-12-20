@@ -130,11 +130,34 @@ few seconds. Nothing is failed.
   `MessageRejected` whose text says "Sending paused for this account", which is
   what AWS actually returned when it shut the account down on 2026-12-20
   (`mapSesError`, `isAccountPausedMessage` in `src/email/ses.ts`). Every other
-  `MessageRejected` stays terminal. Transactional rows return to `queued` and
-  retry, but the sweep still gives up on a row 6 hours after it was created, and
-  a form confirmation is dead-lettered after its 8 attempts. Rows that pause
-  failed before it was classified are recovered with
-  `npm run emails:requeue-paused` (dry run by default).
+  `MessageRejected` stays terminal. Rows that pause failed before it was
+  classified are recovered with `npm run emails:requeue-paused` (dry run by
+  default).
+  - **Transactional rows** return to `queued` and retry. The sweep normally
+    gives up on a row 6 hours after it was created; a row held by the
+    suspension waits 24 hours (`TRANSACTIONAL_SUSPENSION_GIVE_UP_MS`), then
+    fails with "the email provider was unavailable for 24 hours". The hold is
+    capped on purpose: this path carries uptime alerts and confirmation links,
+    which do harm when they arrive days late. The handler does not write the
+    hold reason on the row, so the sweep reads it from `job_logs`: a
+    `send_transactional` dead letter from the last 2 hours whose error carries
+    `E_ACCOUNT_SUSPENDED` and whose payload names the email
+    (`heldBySuspension` in `src/queue/cron.ts`). A held row leaves one every 15
+    to 30 minutes. The dead letter is best effort, so a row whose dead letters
+    were never written keeps the 6 hour rule.
+  - **Form confirmations** throw on a refused send and are dead-lettered after
+    8 attempts. `sweepFormConfirmations` then re-enqueues the job for a
+    subscriber who is still `pending`, signed up in the last 48 hours, and
+    whose newest dead letter is a provable hold (the handler's
+    `FORM_CONFIRMATION_HELD` error: `rate_limited` or `transient`, so nothing
+    left) and is newer than their last claim. The retry is a guarded claim on
+    `confirmation_sent_at`, so one dead letter buys one job, and it does not
+    spend `confirmation_send_count`. The handler skips a job whose claim
+    already has a `completed` log, so an overlapping or redelivered job does
+    not mail twice. Not recovered: a job that died on an ambiguous `failed`
+    result or a stall (the mail may have left), a job lost without a dead
+    letter, and a signup older than 48 hours. Those subscribers stay `pending`
+    until they submit the form again.
 - **Identity not verified:** sending domain flipped to `failed`, campaign
   paused (`config`), customer notified.
 - **Ambiguous transport error** (timeout, 5xx after the request was written):

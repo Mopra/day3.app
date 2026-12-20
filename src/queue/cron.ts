@@ -8,6 +8,7 @@ import {
   imports,
   jobLogs,
   sendingDomains,
+  subscribers,
   transactionalEmails,
   webhookDeliveries,
   type Account,
@@ -19,6 +20,7 @@ import { logJob } from "../lib/job-log";
 import { logger } from "../lib/logger";
 import { identityRowFields, prepareOwnership } from "../services/domain-ownership";
 import { sharedSandboxDomain } from "../services/shared-domain";
+import { CONFIRMATION_RESEND_COOLDOWN_MS } from "../services/form-signup";
 import { enforceAccountHealth } from "../services/health";
 import { notifyAccount, notifyCampaignSent } from "../services/notifications";
 import { withLockedCampaign } from "../services/campaign-write";
@@ -33,6 +35,8 @@ import {
 import { TRANSACTIONAL_BODY_RETENTION_DAYS } from "../services/transactional";
 import { WEBHOOK_STUCK_LOCK_MS } from "../services/webhooks";
 import type { SendBudget } from "../email/send-budget";
+import { E_ACCOUNT_SUSPENDED } from "../email/ses";
+import { FORM_CONFIRMATION_HELD } from "./handlers/send-form-confirmation";
 import { laneCountFor, SEND_BATCH_SIZE, type JobQueue } from "./messages";
 
 const STUCK_LOCK_MINUTES = 15;
@@ -110,6 +114,41 @@ export async function failStuckRecipients(
 // after which they fail and release their quota reservation.
 const TRANSACTIONAL_REQUEUE_MS = 15 * 60 * 1000; // healthy retries keep updatedAt fresher than this
 const TRANSACTIONAL_GIVE_UP_MS = 6 * 60 * 60 * 1000; // a 6h-late transactional email is better failed loudly
+// The one exception to the 6 hour rule: a row held because the provider has
+// suspended the whole sending account. An AWS pause is lifted by a person at
+// AWS and can outlast 6 hours, and the mail is provably unsent the whole time,
+// so these rows wait up to 24 hours. Never longer: this path carries uptime
+// alerts and confirmation links, which do harm when they arrive days late.
+export const TRANSACTIONAL_SUSPENSION_GIVE_UP_MS = 24 * 60 * 60 * 1000;
+// How recent the proof of a suspension hold must be. A held row is re-enqueued
+// every sweep and each job dead-letters about 10.5 minutes later, so a live
+// hold leaves a fresh dead letter every 15 to 30 minutes. Two hours of silence
+// means the row is no longer being refused for that reason.
+export const SUSPENSION_EVIDENCE_MS = 2 * 60 * 60 * 1000;
+export const TRANSACTIONAL_GAVE_UP_ERROR =
+  "send could not be completed (gave up after repeated retries)";
+export const TRANSACTIONAL_PROVIDER_UNAVAILABLE_ERROR =
+  "send could not be completed (the email provider was unavailable for 24 hours)";
+
+// SQL condition: this transactional row is currently held by a provider
+// suspension. The handler returns such a row to `queued` without writing the
+// reason on it, so the signal is the job's dead letter in job_logs: its error
+// is the handler's last error (which carries E_ACCOUNT_SUSPENDED) and its
+// payload is the queue message (which carries the email id). No schema change,
+// and it already covers rows that were held before this shipped. A missing
+// dead letter (the log is best effort) leaves the row on the 6 hour rule.
+function heldBySuspension(nowMs: number) {
+  const evidenceCutoff = new Date(nowMs - SUSPENSION_EVIDENCE_MS).toISOString();
+  const emailIdPattern = '"emailId":"([^"]+)"';
+  return sql`coalesce(${transactionalEmails.id} in (
+    select substring(jl.payload_json from ${emailIdPattern})
+    from job_logs jl
+    where jl.job_type = 'send_transactional'
+      and jl.status = 'dead_letter'
+      and jl.created_at > ${evidenceCutoff}
+      and position(${E_ACCOUNT_SUSPENDED} in jl.error) > 0
+  ), false)`;
+}
 export async function sweepTransactionalEmails(
   db: Db,
   jobsQueue: JobQueue,
@@ -133,18 +172,43 @@ export async function sweepTransactionalEmails(
     .returning({ accountId: transactionalEmails.accountId, to: transactionalEmails.to });
 
   // 2) Queued too long overall → failed + reservation released (provably unsent).
-  const giveUpCutoff = new Date(nowMs - TRANSACTIONAL_GIVE_UP_MS).toISOString();
-  const givenUp = await db
+  // Rows held by a provider suspension get the longer window and their own
+  // reason; they go first so the 6 hour pass below only has to skip the ones
+  // still inside it.
+  const held = heldBySuspension(nowMs);
+  const suspensionCutoff = new Date(nowMs - TRANSACTIONAL_SUSPENSION_GIVE_UP_MS).toISOString();
+  const providerGivenUp = await db
     .update(transactionalEmails)
     .set({
       status: "failed",
-      error: "send could not be completed (gave up after repeated retries)",
+      error: TRANSACTIONAL_PROVIDER_UNAVAILABLE_ERROR,
       updatedAt: nowIso(),
     })
     .where(
-      and(eq(transactionalEmails.status, "queued"), lt(transactionalEmails.createdAt, giveUpCutoff)),
+      and(
+        eq(transactionalEmails.status, "queued"),
+        lt(transactionalEmails.createdAt, suspensionCutoff),
+        held,
+      ),
     )
     .returning({ accountId: transactionalEmails.accountId, to: transactionalEmails.to });
+  const giveUpCutoff = new Date(nowMs - TRANSACTIONAL_GIVE_UP_MS).toISOString();
+  const otherGivenUp = await db
+    .update(transactionalEmails)
+    .set({
+      status: "failed",
+      error: TRANSACTIONAL_GAVE_UP_ERROR,
+      updatedAt: nowIso(),
+    })
+    .where(
+      and(
+        eq(transactionalEmails.status, "queued"),
+        lt(transactionalEmails.createdAt, giveUpCutoff),
+        sql`not ${held}`,
+      ),
+    )
+    .returning({ accountId: transactionalEmails.accountId, to: transactionalEmails.to });
+  const givenUp = [...providerGivenUp, ...otherGivenUp];
 
   // A stuck-lock row's email may have left (crash after handoff), so like the
   // campaign sweep we release its reservation anyway — erring by ≤1 per crash
@@ -178,6 +242,122 @@ export async function sweepTransactionalEmails(
   }
 
   return { failed: stuck.length + givenUp.length, requeued: stale.length };
+}
+
+// Double opt-in confirmations held by the provider. The handler throws on a
+// refused send and BullMQ gives up after 8 attempts (about 10.5 minutes), far
+// shorter than an AWS account pause. Nothing else re-enqueues the job, so the
+// visitor who was told to check their inbox would stay `pending` for good.
+//
+// Driven by the dead letter rather than by scanning subscribers: job_logs is
+// indexed on (job_type, created_at) and holds no such rows on a normal day, so
+// the sweep costs one small indexed read. A subscriber is retried when
+//   - they are still `pending` and signed up within the last 48 hours,
+//   - a dead letter with the handler's "held" error (provably unsent) is newer
+//     than their last claim, so the job behind that claim is finished, and
+//   - nothing has claimed a send for them inside the resend cooldown.
+// The retry is itself a claim: a guarded UPDATE moves `confirmation_sent_at`
+// past the dead letter, so one dead letter buys exactly one re-enqueue and a
+// visitor resubmitting the form cannot race it. It does not spend the
+// lifetime send count, because the earlier claim never produced an email.
+// If the new job is refused too it dead-letters again and the next sweep
+// retries, until the provider recovers or the 48 hours run out.
+export const FORM_CONFIRMATION_MAX_AGE_MS = 48 * 60 * 60 * 1000;
+export const FORM_CONFIRMATION_SWEEP_PAGE = 100;
+
+type HeldConfirmation = { id: string; accountId: string; claimedAt: string | null };
+
+// Query: pending subscribers whose latest confirmation job died on a provider
+// hold. Oldest dead letter first, so a long hold cannot starve anyone.
+async function findHeldConfirmations(db: Db, now: Date): Promise<HeldConfirmation[]> {
+  const ageCutoff = new Date(now.getTime() - FORM_CONFIRMATION_MAX_AGE_MS).toISOString();
+  const cooldownCutoff = new Date(now.getTime() - CONFIRMATION_RESEND_COOLDOWN_MS).toISOString();
+  const subscriberIdPattern = '"subscriberId":"([^"]+)"';
+  const dead = db
+    .select({
+      subscriberId: sql<string>`substring(${jobLogs.payloadJson} from ${subscriberIdPattern})`.as(
+        "subscriber_id",
+      ),
+      diedAt: sql<string>`max(${jobLogs.createdAt})`.as("died_at"),
+    })
+    .from(jobLogs)
+    .where(
+      and(
+        eq(jobLogs.jobType, "send_form_confirmation"),
+        eq(jobLogs.status, "dead_letter"),
+        gt(jobLogs.createdAt, ageCutoff),
+        sql`starts_with(${jobLogs.error}, ${FORM_CONFIRMATION_HELD})`,
+      ),
+    )
+    .groupBy(sql`1`)
+    .as("dead");
+  return db
+    .select({
+      id: subscribers.id,
+      accountId: subscribers.accountId,
+      claimedAt: subscribers.confirmationSentAt,
+    })
+    .from(dead)
+    .innerJoin(subscribers, eq(subscribers.id, dead.subscriberId))
+    .where(
+      and(
+        eq(subscribers.status, "pending"),
+        isNotNull(subscribers.formId),
+        gt(subscribers.createdAt, ageCutoff),
+        lt(subscribers.confirmationSentAt, cooldownCutoff),
+        lt(subscribers.confirmationSentAt, dead.diedAt),
+      ),
+    )
+    .orderBy(asc(dead.diedAt))
+    .limit(FORM_CONFIRMATION_SWEEP_PAGE);
+}
+
+// Command: claim the retry for each held confirmation and enqueue its job.
+export async function sweepFormConfirmations(
+  db: Db,
+  jobsQueue: JobQueue,
+  now: Date,
+): Promise<number> {
+  const held = await findHeldConfirmations(db, now);
+  if (held.length === 0) return 0;
+
+  const cooldownCutoff = new Date(now.getTime() - CONFIRMATION_RESEND_COOLDOWN_MS).toISOString();
+  let requeued = 0;
+  for (const row of held) {
+    // The stamp must land after the dead letter, which was written on the
+    // real clock, so it uses the real clock too (not the injected `now`).
+    const stamp = nowIso();
+    const claimed = await db
+      .update(subscribers)
+      .set({ confirmationSentAt: stamp, updatedAt: stamp })
+      .where(
+        and(
+          eq(subscribers.id, row.id),
+          eq(subscribers.accountId, row.accountId),
+          eq(subscribers.status, "pending"),
+          lt(subscribers.confirmationSentAt, cooldownCutoff),
+        ),
+      )
+      .returning({ id: subscribers.id });
+    if (claimed.length === 0) continue; // confirmed, or claimed by a resubmit, meanwhile
+    try {
+      await jobsQueue.send({
+        type: "send_form_confirmation",
+        subscriberId: row.id,
+        accountId: row.accountId,
+      });
+      requeued += 1;
+    } catch (err) {
+      // No job exists, so hand the claim back: the dead letter is then newer
+      // than the claim again and the next sweep retries.
+      console.error(`[cron] form confirmation re-enqueue failed for ${row.id}:`, err);
+      await db
+        .update(subscribers)
+        .set({ confirmationSentAt: row.claimedAt })
+        .where(and(eq(subscribers.id, row.id), eq(subscribers.confirmationSentAt, stamp)));
+    }
+  }
+  return requeued;
 }
 
 // Automation enrollments need two recoveries.
@@ -1378,6 +1558,8 @@ export async function runScheduledSweeps(deps: CronDeps, now: Date = new Date())
     failed: 0,
     requeued: 0,
   };
+  const formConfirmations =
+    (await stage("form_confirmations", () => sweepFormConfirmations(db, queue, now))) ?? 0;
   // Reset before resume so a period rollover this sweep un-pauses quota-paused
   // campaigns in the same run.
   const usageReset = (await stage("usage_reset", () => resetMonthlyUsage(db, now))) ?? 0;
@@ -1424,6 +1606,7 @@ export async function runScheduledSweeps(deps: CronDeps, now: Date = new Date())
       stuckRestored: stuck.restored,
       transactionalFailed: transactional.failed,
       transactionalRequeued: transactional.requeued,
+      formConfirmationsRequeued: formConfirmations,
       released,
       resumed,
       rescued,

@@ -1,6 +1,14 @@
-import { and, eq } from "drizzle-orm";
+import { and, eq, gte } from "drizzle-orm";
 import type { Db } from "../../db/client";
-import { accounts, forms, sendingDomains, subscribers, type Account } from "../../db/schema";
+import {
+  accounts,
+  forms,
+  jobLogs,
+  sendingDomains,
+  subscribers,
+  type Account,
+  type Subscriber,
+} from "../../db/schema";
 import { logJob } from "../../lib/job-log";
 import { formsBaseUrl } from "../../lib/public-url";
 import type { EmailProvider } from "../../email/provider";
@@ -9,6 +17,15 @@ import { renderFormConfirmationEmail } from "../../services/render-form";
 import { notifyAccountThrottled } from "../../services/notifications";
 import { releaseReservation, reserveQuota } from "../../services/quota";
 import { accountSandboxMode, SANDBOX_MONTHLY_ALLOWANCE } from "../../services/sandbox";
+
+// Prefix of the error thrown when the provider refused the send before
+// sending anything (rate_limited or transient: throttle, daily quota, account
+// suspension, connection never made). The job's last error is what lands on
+// its dead-letter row in job_logs, and sweepFormConfirmations (queue/cron.ts)
+// re-enqueues only dead letters that start with this text. A terminal
+// `failed` result is ambiguous (the mail may have left), so it keeps the
+// other wording and is never picked up by the sweep.
+export const FORM_CONFIRMATION_HELD = "form confirmation held (provider refused before sending)";
 
 export type SendFormConfirmationDeps = {
   db: Db;
@@ -68,6 +85,18 @@ export async function sendFormConfirmation(
       entityId: subscriber.id,
       status: "skipped",
       error: `status is ${subscriber.status}`,
+    });
+    return;
+  }
+  if (await confirmationAlreadySent(db, subscriber)) {
+    // A second job for the same claim (BullMQ redelivery, or a sweep
+    // re-enqueue that overlapped a slow job). One claim is one email.
+    await logJob(db, {
+      jobType: "send_form_confirmation",
+      entityType: "subscriber",
+      entityId: subscriber.id,
+      status: "skipped",
+      error: "confirmation already sent for this claim",
     });
     return;
   }
@@ -190,7 +219,13 @@ export async function sendFormConfirmation(
     // would burn a month's allowance on one signup.
     await releaseReservation(db, account.id, 1);
     // Transient (or sender-not-verified) failure → throw so BullMQ retries.
-    throw new Error(`form confirmation send failed: ${result.error ?? result.status}`);
+    // A provably unsent result carries the held prefix, so that once the
+    // retries exhaust the sweep knows this confirmation is safe to send again.
+    const reason = result.error ?? result.status;
+    if (result.status === "rate_limited" || result.status === "transient") {
+      throw new Error(`${FORM_CONFIRMATION_HELD}: ${reason}`);
+    }
+    throw new Error(`form confirmation send failed: ${reason}`);
   }
 
   await logJob(db, {
@@ -200,6 +235,31 @@ export async function sendFormConfirmation(
     status: "completed",
     payload: { formId: form.id, messageId: result.messageId },
   });
+}
+
+// True when a confirmation has already gone out for the subscriber's current
+// claim. Every job is enqueued behind a claim that stamps
+// `confirmation_sent_at` (claimConfirmationSend for a signup or resubmit,
+// sweepFormConfirmations for a retry after a provider hold), and a successful
+// send writes a `completed` job log. A completed log at or after the stamp
+// therefore means this claim has had its email. The log is best effort: when
+// it is missing this returns false and the job sends, which is what happened
+// before this check existed.
+async function confirmationAlreadySent(db: Db, subscriber: Subscriber): Promise<boolean> {
+  if (!subscriber.confirmationSentAt) return false;
+  const sent = await db
+    .select({ id: jobLogs.id })
+    .from(jobLogs)
+    .where(
+      and(
+        eq(jobLogs.jobType, "send_form_confirmation"),
+        eq(jobLogs.entityId, subscriber.id),
+        eq(jobLogs.status, "completed"),
+        gte(jobLogs.createdAt, subscriber.confirmationSentAt),
+      ),
+    )
+    .limit(1);
+  return sent.length > 0;
 }
 
 // Why this account may not send right now, or null when it may. Mirrors
